@@ -278,3 +278,70 @@ class MpiFaceTrackPaste:
 
     def doit(self, images, generated, mask, crop_info, color_match=True):
         return (track_paste(images, generated, mask, crop_info, color_match),)
+
+
+def gated_level_db(waveform, rate):
+    """Speech level of a (1, C, N) or (C, N) waveform in dBFS: the mean power of 400 ms blocks (75 % overlap) of the
+    channel mix, gated as BS.1770 gates (absolute -70 dB, then 10 dB under the mean of what passed) so pauses and
+    silence do not pull it down. No K-weighting: it only ever compares two speech tracks. None when nothing passes."""
+    x = waveform.float().reshape(-1, waveform.shape[-1]).mean(0)
+    blk, hop = max(1, int(0.4 * rate)), max(1, int(0.1 * rate))
+    if x.numel() < blk:
+        x = F.pad(x, (0, blk - x.numel()))
+    p = x.unfold(0, blk, hop).pow(2).mean(1)
+    p = p[p > 10 ** (-70 / 10)]
+    if p.numel() == 0:
+        return None
+    p = p[p > p.mean() * 10 ** (-10 / 10)]
+    return float(10 * torch.log10(p.mean()))
+
+
+def match_loudness(audio, reference, reference_fallback=None, max_gain_db=20.0, peak_db=-1.0):
+    """`audio` scaled so its speech level equals the first reference that has sound in it; its peak then held at or
+    under `peak_db`. Returns (audio, report)."""
+    lvl = gated_level_db(audio["waveform"], audio["sample_rate"])
+    ref, which = None, None
+    for name, r in (("reference", reference), ("reference_fallback", reference_fallback)):
+        if r is not None and (ref := gated_level_db(r["waveform"], r["sample_rate"])) is not None:
+            which = name
+            break
+    if lvl is None or ref is None:
+        return audio, f"unchanged: {'the audio is silent' if lvl is None else 'no reference has sound'}"
+    gain = max(-60.0, min(max_gain_db, ref - lvl))
+    w = audio["waveform"] * 10 ** (gain / 20)
+    peak = float(w.abs().max())
+    limit = 10 ** (peak_db / 20)
+    if peak > limit:
+        w = w * (limit / peak)
+        gain += 20 * float(np.log10(limit / peak))
+    return {"waveform": w, "sample_rate": audio["sample_rate"]}, f"{lvl:.1f} dB -> {ref:.1f} dB ({which}), gain {gain:+.1f} dB"
+
+
+class MpiAudioMatchLoudness:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "audio": ("AUDIO", {"tooltip": "The track to level (a generated voice)."}),
+                "reference": ("AUDIO", {"tooltip": "The sound whose level to match (the source clip's own sound)."}),
+            },
+            "optional": {
+                "reference_fallback": ("AUDIO", {"tooltip": "Used when the reference is silent (a silent clip: the voice file)."}),
+                "max_gain_db": ("FLOAT", {"default": 20.0, "min": 0.0, "max": 60.0, "step": 1.0, "tooltip": "Never raise by more than this."}),
+                "peak_db": ("FLOAT", {"default": -1.0, "min": -20.0, "max": 0.0, "step": 0.5, "tooltip": "The peak is held at or under this after the gain."}),
+            },
+        }
+
+    RETURN_TYPES = ("AUDIO", "STRING")
+    RETURN_NAMES = ("audio", "report")
+    CATEGORY = "Mpi/Audio"
+    DESCRIPTION = (
+        "Scale a track so its speech level (gated mean power, pauses ignored) equals a reference's, then hold its "
+        "peak under peak_db. A generated voice comes out at its model's own level, whatever the scene: LTX LipDub "
+        "measured -6.5 to -16 LUFS against sources of -13 to -24. A silent reference falls to reference_fallback; "
+        "none with sound = unchanged."
+    )
+    FUNCTION = "doit"
+
+    def doit(self, audio, reference, reference_fallback=None, max_gain_db=20.0, peak_db=-1.0):
+        return match_loudness(audio, reference, reference_fallback, max_gain_db, peak_db)

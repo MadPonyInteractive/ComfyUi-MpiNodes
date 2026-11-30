@@ -9,7 +9,7 @@ import sys
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from lipsync import lab_to_rgb, rgb_to_lab, track_crop, track_paste  # noqa: E402
+from lipsync import gated_level_db, lab_to_rgb, match_loudness, rgb_to_lab, track_crop, track_paste  # noqa: E402
 
 N, H, W = 9, 300, 400
 
@@ -140,6 +140,45 @@ def test_lips_free_without_a_mouth_mask_holds_everything():
     *_, free = track_crop(img, face, None, size=128, zoom=False)
     assert free.min() == 1
 
+
+def _speech(rate, seconds, db, pauses=True):
+    """A 220 Hz tone at `db` dBFS RMS, with every other half second silent (a talker's pauses) when `pauses`."""
+    t = torch.arange(int(rate * seconds)) / rate
+    w = torch.sin(2 * torch.pi * 220 * t) * (2 ** 0.5) * 10 ** (db / 20)
+    if pauses:
+        w = w * ((t * 2).floor() % 2 == 0)
+    return {"waveform": w.reshape(1, 1, -1).repeat(1, 2, 1), "sample_rate": rate}
+
+
+def test_level_gates_out_the_pauses():
+    # Half the clip silent: the plain mean power sits 3 dB under the talking (-23); the gate drops the silent
+    # blocks, so only blocks straddling a pause edge still pull it down (BS.1770 meters do the same).
+    a, b = _speech(44100, 4, -20, pauses=True), _speech(44100, 4, -20, pauses=False)
+    assert abs(gated_level_db(b["waveform"], 44100) + 20) < 0.1
+    assert -22.5 < gated_level_db(a["waveform"], 44100) < -20
+
+
+def test_match_loudness_turns_a_loud_voice_down_to_the_source():
+    # LipDub's L4 case: the voice ~11 dB over the clip's own sound (MPI-538 T89L).
+    ref = _speech(48000, 3, -20)
+    out, report = match_loudness(_speech(44100, 3, -9), ref)
+    assert abs(gated_level_db(out["waveform"], 44100) - gated_level_db(ref["waveform"], 48000)) < 0.1, report
+    assert out["sample_rate"] == 44100
+
+
+def test_match_loudness_holds_the_peak():
+    out, report = match_loudness(_speech(44100, 3, -30), _speech(44100, 3, -3), max_gain_db=60)
+    assert float(out["waveform"].abs().max()) <= 10 ** (-1 / 20) + 1e-6, report
+
+
+def test_match_loudness_falls_back_then_leaves_alone():
+    silent = {"waveform": torch.zeros(1, 2, 44100), "sample_rate": 44100}
+    fb = _speech(44100, 3, -18)
+    out, _ = match_loudness(_speech(44100, 3, -9), silent, fb)
+    assert abs(gated_level_db(out["waveform"], 44100) - gated_level_db(fb["waveform"], 44100)) < 0.1
+    voice = _speech(44100, 3, -9)
+    out, report = match_loudness(voice, silent, None)
+    assert out is voice and report.startswith("unchanged")
 
 
 if __name__ == "__main__":

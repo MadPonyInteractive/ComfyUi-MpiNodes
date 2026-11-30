@@ -122,7 +122,7 @@ from .preview import MpiVideoSamplingPreview, MpiTinyVaeLoader
 from .splat import MpiBrushTrain
 from .scene import MpiPanoDepth, MpiLiftDepth, MpiWrapPad, MpiWrapCrop, MpiWrapSoften, MpiWrapCutMerge
 from .grade import MpiGradeMatch, MpiGradeBack
-from .lipsync import MpiFaceTrackCrop, MpiFaceTrackPaste
+from .lipsync import MpiFaceTrackCrop, MpiFaceTrackPaste, MpiAudioMatchLoudness
 from .region import MpiRegionTrack
 from .detailer import (
     NODE_CLASS_MAPPINGS as DETAILER_CLASS_MAPPINGS,
@@ -328,6 +328,7 @@ NODE_CLASS_MAPPINGS = {
     "MpiGradeBack": MpiGradeBack,
     "MpiFaceTrackCrop": MpiFaceTrackCrop,
     "MpiFaceTrackPaste": MpiFaceTrackPaste,
+    "MpiAudioMatchLoudness": MpiAudioMatchLoudness,
     "MpiRegionTrack": MpiRegionTrack,
     # TESTS
     # "MpiDummyToggleNode": MpiDummyToggleNode,
@@ -483,6 +484,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MpiGradeBack": "Mpi Grade Back",
     "MpiFaceTrackCrop": "Mpi Face Track Crop",
     "MpiFaceTrackPaste": "Mpi Face Track Paste",
+    "MpiAudioMatchLoudness": "Mpi Audio Match Loudness",
     "MpiRegionTrack": "Mpi Region Track",
 }
 
