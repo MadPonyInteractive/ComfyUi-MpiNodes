@@ -123,6 +123,7 @@ from .splat import MpiBrushTrain
 from .scene import MpiPanoDepth, MpiLiftDepth, MpiWrapPad, MpiWrapCrop, MpiWrapSoften, MpiWrapCutMerge
 from .grade import MpiGradeMatch, MpiGradeBack
 from .lipsync import MpiFaceTrackCrop, MpiFaceTrackPaste
+from .region import MpiRegionTrack
 from .detailer import (
     NODE_CLASS_MAPPINGS as DETAILER_CLASS_MAPPINGS,
     NODE_DISPLAY_NAME_MAPPINGS as DETAILER_DISPLAY_NAME_MAPPINGS,
@@ -327,6 +328,7 @@ NODE_CLASS_MAPPINGS = {
     "MpiGradeBack": MpiGradeBack,
     "MpiFaceTrackCrop": MpiFaceTrackCrop,
     "MpiFaceTrackPaste": MpiFaceTrackPaste,
+    "MpiRegionTrack": MpiRegionTrack,
     # TESTS
     # "MpiDummyToggleNode": MpiDummyToggleNode,
     # "MpiDynamicCombo": MpiDynamicCombo,
@@ -481,6 +483,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MpiGradeBack": "Mpi Grade Back",
     "MpiFaceTrackCrop": "Mpi Face Track Crop",
     "MpiFaceTrackPaste": "Mpi Face Track Paste",
+    "MpiRegionTrack": "Mpi Region Track",
 }
 
 NODE_CLASS_MAPPINGS.update(DETAILER_CLASS_MAPPINGS)
