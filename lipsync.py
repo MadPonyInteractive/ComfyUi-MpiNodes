@@ -297,11 +297,11 @@ def gated_level_db(waveform, rate):
 
 
 def match_loudness(audio, reference, reference_fallback=None, max_gain_db=20.0, peak_db=-1.0,
-                   speech_floor_db=-35.0, no_speech_db=-20.0):
+                   speech_floor_db=-35.0, no_speech_db=-23.0):
     """`audio` scaled so its speech level equals the first reference with speech in it; its peak then held at or
     under `peak_db`. A reference under `speech_floor_db` holds no speech (a silent clip's room noise passes the
     BS.1770 gate: Grantiz videoTrim_005 measures -45 dB, talking clips -15 to -28); with none, `no_speech_db`, a
-    dialogue level. Returns (audio, report)."""
+    dialogue level (this meter reads ~2.6 dB under LUFS on speech: -23 lands ~-20 LUFS). Returns (audio, report)."""
     lvl = gated_level_db(audio["waveform"], audio["sample_rate"])
     if lvl is None:
         return audio, "unchanged: the audio is silent"
@@ -342,7 +342,7 @@ class MpiAudioMatchLoudness:
         "Scale a track so its speech level (gated mean power, pauses ignored) equals a reference's, then hold its "
         "peak under peak_db. A generated voice comes out at its model's own level, whatever the scene: LTX LipDub "
         "measured -6.5 to -16 LUFS against sources of -13 to -24. A reference with no speech in it (silent, or room "
-        "noise under -35 dB) falls to reference_fallback; none with speech = a -20 dB dialogue level."
+        "noise under -35 dB) falls to reference_fallback; none with speech = a -23 dB (~-20 LUFS) dialogue level."
     )
     FUNCTION = "doit"
 

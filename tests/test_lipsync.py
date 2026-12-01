@@ -177,7 +177,7 @@ def test_match_loudness_falls_back_then_leaves_alone():
     out, _ = match_loudness(_speech(44100, 3, -9), silent, fb)
     assert abs(gated_level_db(out["waveform"], 44100) - gated_level_db(fb["waveform"], 44100)) < 0.1
     out, report = match_loudness(_speech(44100, 3, -9), silent, None)
-    assert abs(gated_level_db(out["waveform"], 44100) + 20) < 0.1, report
+    assert abs(gated_level_db(out["waveform"], 44100) + 23) < 0.1, report
     voice = {"waveform": torch.zeros(1, 2, 44100), "sample_rate": 44100}
     out, report = match_loudness(voice, fb)
     assert out is voice and report.startswith("unchanged")
@@ -194,7 +194,7 @@ def test_room_noise_is_no_speech():
     # Grantiz videoTrim_005 (MPI-538): nobody speaks, the room measures -45 dB, and the voice was levelled down to it.
     room = _room_noise(48000, 3, -45)
     out, report = match_loudness(_speech(44100, 3, -9), room)
-    assert abs(gated_level_db(out["waveform"], 44100) + 20) < 0.1, report
+    assert abs(gated_level_db(out["waveform"], 44100) + 23) < 0.1, report
     fb = _speech(44100, 3, -24)
     out, report = match_loudness(_speech(44100, 3, -9), room, fb)
     assert abs(gated_level_db(out["waveform"], 44100) - gated_level_db(fb["waveform"], 44100)) < 0.1, report
