@@ -18,13 +18,20 @@ _MATH_BINOPS = {
 }
 _MATH_UNARYOPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
 _MATH_FUNCS = {n: getattr(math, n) for n in dir(math) if not n.startswith("__")}
+# The four builtins graphs keep reaching for; `math` has none of these names, so nothing is shadowed.
+_MATH_FUNCS.update(abs=abs, min=min, max=max, round=round)
+
+
+class RefusedExpression(ValueError):
+    """safe_math refused the expression itself (its syntax, a name, a call) - always an authoring
+    bug, unlike an arithmetic error (division by zero, a math domain error) on some inputs."""
 
 
 def safe_math(expression, variables):
     """Evaluate an arithmetic `expression` string with the given `variables`
-    dict, using only +-*///%** , comparisons, math.* functions and numeric
-    literals. Raises ValueError on anything else (attribute access, calls to
-    non-math names, imports, etc.)."""
+    dict, using only +-*///%** , comparisons, math.* functions, abs/min/max/round
+    and numeric literals. Raises RefusedExpression (a ValueError) on anything else
+    (attribute access, calls to other names, imports, etc.)."""
     _CMP = {
         ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt,
         ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge,
@@ -36,7 +43,7 @@ def safe_math(expression, variables):
         if isinstance(node, ast.Name):
             if node.id in variables:
                 return variables[node.id]
-            raise ValueError(f"unknown name '{node.id}'")
+            raise RefusedExpression(f"unknown name '{node.id}'")
         if isinstance(node, ast.BinOp) and type(node.op) in _MATH_BINOPS:
             return _MATH_BINOPS[type(node.op)](_ev(node.left), _ev(node.right))
         if isinstance(node, ast.UnaryOp) and type(node.op) in _MATH_UNARYOPS:
@@ -48,15 +55,18 @@ def safe_math(expression, variables):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             fn = _MATH_FUNCS.get(node.func.id)
             if fn is None or node.keywords:
-                raise ValueError(f"disallowed call '{getattr(node.func, 'id', '?')}'")
+                raise RefusedExpression(f"disallowed call '{getattr(node.func, 'id', '?')}'")
             return fn(*[_ev(a) for a in node.args])
-        raise ValueError(f"disallowed expression: {ast.dump(node)}")
+        raise RefusedExpression(f"disallowed expression: {ast.dump(node)}")
 
     # Parse in the default module mode and pull out the single expression, so
     # the source carries no dynamic-execution keyword at all.
-    parsed = ast.parse(expression).body
+    try:
+        parsed = ast.parse(expression).body
+    except SyntaxError as e:
+        raise RefusedExpression(f"not a valid expression ({e.msg})") from e
     if len(parsed) != 1 or not isinstance(parsed[0], ast.Expr):
-        raise ValueError("expected a single arithmetic expression")
+        raise RefusedExpression("expected a single arithmetic expression")
     return _ev(parsed[0].value)
 
 

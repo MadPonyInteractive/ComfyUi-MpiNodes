@@ -1,4 +1,4 @@
-from .help_funcs import AlwaysEqualProxy, safe_math
+from .help_funcs import AlwaysEqualProxy, RefusedExpression, safe_math
 
 class MpiMath:
     @classmethod
@@ -21,12 +21,18 @@ class MpiMath:
     RETURN_NAMES = ("result",)
     FUNCTION = "doit"
     CATEGORY = "MpiNodes/Math"
-    DESCRIPTION = "Simple math node that takes inputs (a, b, c) and evaluates a python expression. b and c are optional."
+    DESCRIPTION = ("Simple math node that takes inputs (a, b, c) and evaluates a python expression. b and c are optional. "
+                   "An expression it cannot run fails the run; an arithmetic error (e.g. division by zero) gives 0.0.")
 
     def doit(self, a, math_expression, b=0, c=0):
         try:
             result = safe_math(math_expression, {"a": a, "b": b, "c": c})
             return (result,)
+        except RefusedExpression as e:
+            # Never a silent 0: a refused expression is a broken graph, and 0 flows on as a size or a duration.
+            raise ValueError(f"MpiMath cannot run '{math_expression}': {e}. Allowed: a, b, c, numbers, "
+                             "+ - * / // % **, one comparison, x if test else y, math functions, "
+                             "abs/min/max/round.") from e
         except Exception as e:
             print(f"[MpiMath] Error evaluating expression '{math_expression}': {e}")
             return (0.0,)
