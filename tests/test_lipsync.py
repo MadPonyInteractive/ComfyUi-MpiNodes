@@ -176,9 +176,37 @@ def test_match_loudness_falls_back_then_leaves_alone():
     fb = _speech(44100, 3, -18)
     out, _ = match_loudness(_speech(44100, 3, -9), silent, fb)
     assert abs(gated_level_db(out["waveform"], 44100) - gated_level_db(fb["waveform"], 44100)) < 0.1
-    voice = _speech(44100, 3, -9)
-    out, report = match_loudness(voice, silent, None)
+    out, report = match_loudness(_speech(44100, 3, -9), silent, None)
+    assert abs(gated_level_db(out["waveform"], 44100) + 20) < 0.1, report
+    voice = {"waveform": torch.zeros(1, 2, 44100), "sample_rate": 44100}
+    out, report = match_loudness(voice, fb)
     assert out is voice and report.startswith("unchanged")
+
+
+def _room_noise(rate, seconds, db):
+    """Steady noise at `db` dBFS RMS, no pauses: a silent clip's room tone, which passes the BS.1770 gate."""
+    g = torch.Generator().manual_seed(0)
+    w = torch.randn(int(rate * seconds), generator=g) * 10 ** (db / 20)
+    return {"waveform": w.reshape(1, 1, -1).repeat(1, 2, 1), "sample_rate": rate}
+
+
+def test_room_noise_is_no_speech():
+    # Grantiz videoTrim_005 (MPI-538): nobody speaks, the room measures -45 dB, and the voice was levelled down to it.
+    room = _room_noise(48000, 3, -45)
+    out, report = match_loudness(_speech(44100, 3, -9), room)
+    assert abs(gated_level_db(out["waveform"], 44100) + 20) < 0.1, report
+    fb = _speech(44100, 3, -24)
+    out, report = match_loudness(_speech(44100, 3, -9), room, fb)
+    assert abs(gated_level_db(out["waveform"], 44100) - gated_level_db(fb["waveform"], 44100)) < 0.1, report
+    assert "reference_fallback" in report
+
+
+def test_quiet_real_speech_is_still_matched():
+    # The quietest talking clip measured -27.6 dB (L5): over the -35 floor, so it is matched, not replaced.
+    ref = _speech(48000, 3, -30)
+    out, report = match_loudness(_speech(44100, 3, -9), ref)
+    assert abs(gated_level_db(out["waveform"], 44100) - gated_level_db(ref["waveform"], 48000)) < 0.1, report
+    assert "(reference)" in report
 
 
 if __name__ == "__main__":

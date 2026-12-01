@@ -296,17 +296,20 @@ def gated_level_db(waveform, rate):
     return float(10 * torch.log10(p.mean()))
 
 
-def match_loudness(audio, reference, reference_fallback=None, max_gain_db=20.0, peak_db=-1.0):
-    """`audio` scaled so its speech level equals the first reference that has sound in it; its peak then held at or
-    under `peak_db`. Returns (audio, report)."""
+def match_loudness(audio, reference, reference_fallback=None, max_gain_db=20.0, peak_db=-1.0,
+                   speech_floor_db=-35.0, no_speech_db=-20.0):
+    """`audio` scaled so its speech level equals the first reference with speech in it; its peak then held at or
+    under `peak_db`. A reference under `speech_floor_db` holds no speech (a silent clip's room noise passes the
+    BS.1770 gate: Grantiz videoTrim_005 measures -45 dB, talking clips -15 to -28); with none, `no_speech_db`, a
+    dialogue level. Returns (audio, report)."""
     lvl = gated_level_db(audio["waveform"], audio["sample_rate"])
-    ref, which = None, None
+    if lvl is None:
+        return audio, "unchanged: the audio is silent"
+    ref, which = no_speech_db, "no speech in any reference: dialogue level"
     for name, r in (("reference", reference), ("reference_fallback", reference_fallback)):
-        if r is not None and (ref := gated_level_db(r["waveform"], r["sample_rate"])) is not None:
-            which = name
+        if r is not None and (rl := gated_level_db(r["waveform"], r["sample_rate"])) is not None and rl >= speech_floor_db:
+            ref, which = rl, name
             break
-    if lvl is None or ref is None:
-        return audio, f"unchanged: {'the audio is silent' if lvl is None else 'no reference has sound'}"
     gain = max(-60.0, min(max_gain_db, ref - lvl))
     w = audio["waveform"] * 10 ** (gain / 20)
     peak = float(w.abs().max())
@@ -326,7 +329,7 @@ class MpiAudioMatchLoudness:
                 "reference": ("AUDIO", {"tooltip": "The sound whose level to match (the source clip's own sound)."}),
             },
             "optional": {
-                "reference_fallback": ("AUDIO", {"tooltip": "Used when the reference is silent (a silent clip: the voice file)."}),
+                "reference_fallback": ("AUDIO", {"tooltip": "Used when the reference holds no speech (a silent clip, room noise only: the voice file)."}),
                 "max_gain_db": ("FLOAT", {"default": 20.0, "min": 0.0, "max": 60.0, "step": 1.0, "tooltip": "Never raise by more than this."}),
                 "peak_db": ("FLOAT", {"default": -1.0, "min": -20.0, "max": 0.0, "step": 0.5, "tooltip": "The peak is held at or under this after the gain."}),
             },
@@ -338,8 +341,8 @@ class MpiAudioMatchLoudness:
     DESCRIPTION = (
         "Scale a track so its speech level (gated mean power, pauses ignored) equals a reference's, then hold its "
         "peak under peak_db. A generated voice comes out at its model's own level, whatever the scene: LTX LipDub "
-        "measured -6.5 to -16 LUFS against sources of -13 to -24. A silent reference falls to reference_fallback; "
-        "none with sound = unchanged."
+        "measured -6.5 to -16 LUFS against sources of -13 to -24. A reference with no speech in it (silent, or room "
+        "noise under -35 dB) falls to reference_fallback; none with speech = a -20 dB dialogue level."
     )
     FUNCTION = "doit"
 
