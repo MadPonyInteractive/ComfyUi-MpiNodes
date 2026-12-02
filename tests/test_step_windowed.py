@@ -164,8 +164,78 @@ def check_commit_steps():
     print(f"ok commit steps: window 2 owns {min(owned)}-{max(owned)}, the overlap with window 1 stays window 1's")
 
 
+def check_res_multistep():
+    """res_multistep keeps each window's history across steps, so fused windows equal one res_multistep pass
+    (MPI-1721). Before, a one-step call had no previous prediction and every step ran as Euler."""
+    samples = torch.randn(1, 4, 30, 3, 5)
+    one, info1 = _run(samples, 10_000, 4, "res_multistep")
+    many, info = _run(samples, 12, 4, "res_multistep")
+    euler, _ = _run(samples, 10_000, 4, "euler")
+    assert info1.startswith("single pass") and int(info.split()[0]) > 1, (info1, info)
+    assert "res_multistep kept its history" in info, info
+    diff = (one - many).abs().max().item()
+    assert diff < 1e-5, f"windowed res_multistep differs from one pass by {diff}"
+    assert (one - euler).abs().max().item() > 1e-3, "res_multistep and euler agree: the test cannot tell them apart"
+    print(f"ok res_multistep: windowed = one pass (max diff {diff:.1e}), not Euler")
+
+
+class _CacheGuider(_Guider):
+    """A guider carrying a real core EasyCache holder, run through core's own EasyCache wrappers the way
+    CFGGuider.sample would: OUTER_SAMPLE wrapper per call (clone + reset), forward wrapper per model call."""
+
+    def __init__(self):
+        from comfy_extras import nodes_easycache as ec
+        self.ec = ec
+        self.model_options = {"transformer_options": {
+            "easycache": ec.EasyCacheHolder(0.2, 0.15, 0.95, 1, False, output_channels=4)}}
+        self.model_patcher = types.SimpleNamespace(
+            model=types.SimpleNamespace(latent_format=types.SimpleNamespace(temporal_downscale_ratio=1),
+                                        model_sampling=_Sampling()),
+            load_device="cpu")
+
+    def sample(self, noise, latent, smp, sigmas, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+        guider, ec = self, self.ec
+
+        class _CachedWrap(_Wrap):
+            def __call__(self, x, sigma, model_options={}, seed=None):
+                to = guider.model_options["transformer_options"]
+                to["sigmas"], to["uuids"] = sigma, ["c0"]
+                ec.easycache_calc_cond_batch_wrapper(lambda *a: None, guider.model_options)
+                plain = super().__call__
+                return ec.easycache_forward_wrapper(lambda x_, t: plain(x_, sigma), x.clone(), to)
+
+        class _Exec:
+            class_obj = guider
+
+            def __call__(self, noise, latent, smp, sigmas, *rest):
+                return smp.sample(_CachedWrap(), sigmas, {}, None, noise, latent, None, True)
+
+        return ec.easycache_sample_wrapper(_Exec(), noise, latent, smp, sigmas)
+
+
+def check_easycache():
+    """Each window keeps its own EasyCache state across the steps and skips steps, as one pass does (MPI-1721).
+    Before, core's per-call clone + reset handed every one-step call a fresh cache: 0 skipped, ever."""
+    samples = torch.randn(1, 4, 30, 3, 5)
+    sigmas = torch.linspace(1.0, 0.0, 26)
+    smp = comfy.samplers.sampler_object("euler")
+    guider = _CacheGuider()
+    base_holder = guider.model_options["transformer_options"]["easycache"]
+    node = sampler.MpiStepWindowedSampler()
+    out, _, info = node.doit(_Noise(), guider, smp, sigmas, {"samples": samples}, 12, 4, 1)
+    assert int(info.split()[0]) > 1, info
+    skipped = eval(info.split("EasyCache skipped ")[1].split(" of ")[0])
+    assert len(skipped) == int(info.split()[0]) and all(n > 0 for n in skipped), info
+    assert guider.model_options["transformer_options"]["easycache"] is base_holder, "the guider's holder was swapped"
+    assert base_holder.total_steps_skipped == 0 and not base_holder.uuid_cache_diffs, "the guider's own holder was used"
+    assert torch.isfinite(out["samples"]).all()
+    print(f"ok easycache: windows skipped {skipped} of 25 steps each")
+
+
 if __name__ == "__main__":
     torch.manual_seed(0)
+    check_res_multistep()
+    check_easycache()
     check(torch.randn(1, 4, 30, 3, 5), "video only")
     check(NestedTensor([torch.randn(1, 4, 30, 3, 5), torch.randn(1, 8, 60)]), "video + audio")
     check_noisy(NestedTensor([torch.randn(1, 4, 30, 3, 5), torch.randn(1, 8, 60)]), "lcm, two window layouts agree")

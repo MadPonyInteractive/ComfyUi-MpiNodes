@@ -399,6 +399,85 @@ def _window_keyframes(guider, start, end, total, audio_span):
             guider.original_conds[name] = conds
 
 
+def _window_caches(guiders):
+    """One EasyCache (or LazyCache) state per window, kept from step to step.
+
+    The step-fused loop calls `guider.sample` once per window per step, and
+    EasyCache's OUTER_SAMPLE wrapper clones a fresh holder and resets it on every
+    call, so it never saw a second step and skipped nothing: a windowed 25-step
+    pass ran every step dense (Cubric Studio MPI-1721). Each window gets its own
+    holder whose `clone` hands back itself and whose `reset` keeps the state, so
+    the wrapper's per-call clone/reset carry it across the steps. Window shapes are
+    fixed, so the holder's own shape-change reset is never needed. `_end_caches`
+    clears them when the run ends. None for a guider with no cache patched on.
+    """
+    caches = []
+    for g in guiders:
+        base = (getattr(g, "model_options", None) or {}).get("transformer_options", {}).get("easycache")
+        if base is None:
+            caches.append(None)
+            continue
+        holder = base.clone()
+        holder.clone = lambda h=holder: h
+        holder.reset = lambda h=holder: h
+        caches.append(holder)
+    return caches
+
+
+def _end_caches(caches):
+    """Each window's skipped-step count, then the holders' real reset (frees the cached diffs)."""
+    skipped = [None if h is None else h.total_steps_skipped for h in caches]
+    for h in caches:
+        if h is not None:
+            type(h).reset(h)
+    return skipped
+
+
+@contextlib.contextmanager
+def _window_cache(guider, holder):
+    """Hand this window's own cache holder to one `guider.sample` call."""
+    if holder is None:
+        yield
+        return
+    import comfy.model_patcher  # type: ignore  # here: the CPU tests stub `comfy` without it
+    orig = guider.model_options
+    opts = comfy.model_patcher.create_model_options_clone(orig)
+    opts["transformer_options"]["easycache"] = holder
+    guider.model_options = opts
+    try:
+        yield
+    finally:
+        guider.model_options = orig
+
+
+def _res_multistep_step(model, x, sigmas, extra_args, history):
+    """One step of core's res_multistep (eta 0, the `res_multistep` sampler), history kept by the caller.
+
+    The step-fused loop hands the sampler one sigma pair at a time, so core's
+    res_multistep never had an `old_denoised` and ran every step as Euler. Here a
+    window's previous prediction and sigma ride in `history` from one step to the
+    next, the same second-order update core makes inside one call (MPI-1721).
+    """
+    sigma, sigma_next = sigmas[0], sigmas[1]
+    denoised = model(x, sigma * x.new_ones([x.shape[0]]), **extra_args)
+    old = history.get("denoised")
+    if sigma_next == 0 or old is None:
+        x = x + (x - denoised) / sigma * (sigma_next - sigma)
+    else:
+        t_fn = lambda s: s.log().neg()  # noqa: E731
+        t, t_next, t_prev = t_fn(sigma), t_fn(sigma_next), t_fn(history["sigma"])
+        h = t_next - t
+        c2 = (t_prev - t) / h
+        phi1 = torch.expm1(-h) / -h
+        phi2 = (phi1 - 1.0) / -h
+        b1 = torch.nan_to_num(phi1 - phi2 / c2, nan=0.0)
+        b2 = torch.nan_to_num(phi2 / c2, nan=0.0)
+        x = (-h).exp() * x + h * (b1 * denoised + b2 * old.to(denoised.device))
+    history["denoised"] = denoised
+    history["sigma"] = sigma
+    return x
+
+
 def _slice_rest(rest, a0, a1, ref_len, dim=-1):
     """Slice the audio side of an AV latent along its time axis `dim`.
 
@@ -720,8 +799,12 @@ class _StartedSampler(comfy.samplers.KSAMPLER):
     what `guider.sample` returns has already been through process_latent_out.
     """
 
-    def __init__(self, base, start, step_noise):
+    def __init__(self, base, start, step_noise, history=None):
         options = dict(base.extra_options)
+        # res_multistep reads the previous step's prediction; a one-step call has none, so the
+        # window's own `history` (kept by the caller across steps) stands in for it.
+        is_res = getattr(base.sampler_function, "__name__", "") == "sample_res_multistep"
+        self.history = history if is_res else None
         # A sampler that adds fresh noise each step (lcm, the ancestrals) would draw it per
         # window, so two windows would add DIFFERENT noise to the frames they share and the
         # blend would average it toward zero: a washed-out overlap. Hand every window its
@@ -743,9 +826,13 @@ class _StartedSampler(comfy.samplers.KSAMPLER):
         if x is None:
             x = model_sampling.noise_scaling(sigmas[0], noise, latent_image,
                                              self.max_denoise(model_wrap, sigmas))
-        x = self.sampler_function(model_k, x.to(noise.device, noise.dtype), sigmas,
-                                  extra_args=extra_args, callback=None, disable=True,
-                                  **self.extra_options)
+        if self.history is not None:
+            x = _res_multistep_step(model_k, x.to(noise.device, noise.dtype), sigmas,
+                                    extra_args, self.history)
+        else:
+            x = self.sampler_function(model_k, x.to(noise.device, noise.dtype), sigmas,
+                                      extra_args=extra_args, callback=None, disable=True,
+                                      **self.extra_options)
         self.result = x
         return model_sampling.inverse_noise_scaling(sigmas[-1], x)
 
@@ -882,6 +969,8 @@ class MpiStepWindowedSampler(MpiWindowedSampler):
         bar = None if disable_pbar else tqdm(total=steps * len(spans))
         state = None      # model-space x for the whole clip at the current sigma, per stream
         returned = None   # the same, as guider.sample hands it back (process_latent_out)
+        caches = _window_caches(guiders)  # EasyCache state per window, across steps
+        histories = [{} for _ in spans]   # res_multistep state per window, across steps
         for step in range(steps):
             g = torch.Generator().manual_seed(noise.seed + 1 + step)
             step_noise = [torch.randn(s.shape, generator=g) for s in streams]
@@ -903,9 +992,10 @@ class MpiStepWindowedSampler(MpiWindowedSampler):
                                                          for t in full[1:]]
                     return comfy.utils.pack_latents(parts)[0] if len(parts) > 1 else parts[0]
                 seg_start = None if state is None else window_of(state)
-                started = _StartedSampler(sampler, seg_start, window_of(step_noise))
+                started = _StartedSampler(sampler, seg_start, window_of(step_noise), histories[index])
                 with _window_positions(guiders[index], start), \
-                        _window_keyframes(guiders[index], start, end, total, (a0, a1)):
+                        _window_keyframes(guiders[index], start, end, total, (a0, a1)), \
+                        _window_cache(guiders[index], caches[index]):
                     result = guiders[index].sample(seg_noise, seg_samples, started, sigmas[step:step + 2],
                                                    denoise_mask=seg_mask, callback=None,
                                                    disable_pbar=True, seed=noise.seed)
@@ -930,6 +1020,12 @@ class MpiStepWindowedSampler(MpiWindowedSampler):
             returned = [a / n for a, n in zip(out_acc, norms)]
         if bar is not None:
             bar.close()
+        skipped = _end_caches(caches)
+        if any(n is not None for n in skipped):
+            info += f". EasyCache skipped {skipped} of {steps} steps per window"
+            print(f"[MpiStepWindowedSampler] EasyCache skipped {skipped} of {steps} steps per window")
+        if histories[0]:
+            info += ". res_multistep kept its history per window"
 
         out = latent.copy()
         out.pop("downscale_ratio_spacial", None)
