@@ -333,6 +333,49 @@ def load_lora_cached(lora_name):
     return lora
 
 
+# H3-Tiny 17B (github.com/fuyi25/MiniMax-H3-Tiny) cut blocks 6-11, 13 and 15 of MiniMax H3's 50 and renumbered the
+# rest 0-41 with NO retraining, so its block n holds the original block H3_TINY_KEPT[n]. Every H3 LoRA names the
+# ORIGINAL numbers: unmapped, Tiny's block 6 gets the LoRA of cut block 6 and blocks 42-49 are dropped. A 42-block
+# H3 is only ever Tiny (Cubric Studio MPI-1723), so any LoRA on it is renumbered; the cut blocks' keys are dropped.
+H3_TINY_CUT = frozenset((6, 7, 8, 9, 10, 11, 13, 15))
+H3_TINY_KEPT = tuple(b for b in range(50) if b not in H3_TINY_CUT)
+_H3_TINY_NEW = {orig: new for new, orig in enumerate(H3_TINY_KEPT)}
+_H3_BLOCK_KEY = re.compile(r"^((?:model\.)?(?:diffusion_model|transformer)\.blocks\.|lora_unet_blocks_)(\d+)([._].*)$")
+_h3_tiny_lora_cache = {}
+
+
+def _is_h3_tiny(model):
+    dm = getattr(getattr(model, "model", None), "diffusion_model", None)
+    if dm is None or not any(c.__name__ == "MiniMaxH3Model" for c in type(dm).__mro__):
+        return False
+    return len(dm.blocks) == len(H3_TINY_KEPT)
+
+
+def remap_lora_h3_tiny(lora):
+    """A full-H3 LoRA dict with its block keys renumbered to H3-Tiny's; cut blocks' keys dropped, others untouched."""
+    out = {}
+    for key, value in lora.items():
+        m = _H3_BLOCK_KEY.match(key)
+        if not m:
+            out[key] = value
+            continue
+        block = int(m.group(2))
+        if block in _H3_TINY_NEW:
+            out[f"{m.group(1)}{_H3_TINY_NEW[block]}{m.group(3)}"] = value
+    return out
+
+
+def fit_lora_to_model(lora, model):
+    """The LoRA dict to apply to `model`: as is, or renumbered when the model is H3-Tiny."""
+    if not lora or not _is_h3_tiny(model):
+        return lora
+    hit = _h3_tiny_lora_cache.get(id(lora))
+    if hit is None or hit[0] is not lora:
+        hit = (lora, remap_lora_h3_tiny(lora))
+        _h3_tiny_lora_cache[id(lora)] = hit
+    return hit[1]
+
+
 def wrap_in_underscores(s):
     # Remove any leading/trailing underscores
     cleaned = re.sub(r"^_*(.*?)_*$", r"\1", s.strip())

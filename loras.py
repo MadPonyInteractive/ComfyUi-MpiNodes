@@ -1,4 +1,4 @@
-from .help_funcs import load_lora_cached, comfy_paths, AlwaysEqualProxy
+from .help_funcs import load_lora_cached, fit_lora_to_model, comfy_paths, AlwaysEqualProxy
 import comfy.sd  # type: ignore
 
 
@@ -54,10 +54,10 @@ class MpiDoubleLora:
         lora = load_lora_cached(lora_name)
 
         model_a_out, clip_a_out = comfy.sd.load_lora_for_models(
-            model_a, clip_a, lora, strength_model, strength_clip
+            model_a, clip_a, fit_lora_to_model(lora, model_a), strength_model, strength_clip
         )
         model_b_out, clip_b_out = comfy.sd.load_lora_for_models(
-            model_b, clip_b, lora, strength_model, strength_clip
+            model_b, clip_b, fit_lora_to_model(lora, model_b), strength_model, strength_clip
         )
 
         return (model_a_out, model_b_out, clip_b_out, clip_a_out)
@@ -103,7 +103,7 @@ class MpiLoraModel:
         lora = load_lora_cached(lora_name)
 
         model_out, clip_a_out = comfy.sd.load_lora_for_models(
-            model, None, lora, strength_model, 0.0
+            model, None, fit_lora_to_model(lora, model), strength_model, 0.0
         )
 
         return (model_out, lora_name, strength_model)
@@ -237,7 +237,7 @@ class MpiStyleLoras:
                 out["model"], out["clip"] = comfy.sd.load_lora_for_models(
                     style["model"],
                     style["clip"],
-                    lora,
+                    fit_lora_to_model(lora, style["model"]),
                     strength_model,
                     strength_clip,
                 )
@@ -292,7 +292,7 @@ class MpiLoraModelClip:
         lora = load_lora_cached(lora_name)
 
         model_out, clip_out = comfy.sd.load_lora_for_models(
-            model, clip, lora, strength_model, strength_clip
+            model, clip, fit_lora_to_model(lora, model), strength_model, strength_clip
         )
 
         return (model_out, clip_out, lora_name, strength_model, strength_clip)
