@@ -120,7 +120,7 @@ from .video import MpiAudioRange, MpiAudioSplice, MpiHasAudio, MpiSaveVideo, Mpi
 from .latent import MpiSaveLatent, MpiLoadLatent, MpiStageLatents, MpiLatentUpscale, MpiH3WindowJoin
 from .preview import MpiVideoSamplingPreview, MpiTinyVaeLoader
 from .splat import MpiBrushTrain
-from .scene import MpiPanoDepth, MpiLiftDepth, MpiWrapPad, MpiWrapCrop, MpiWrapSoften, MpiWrapCutMerge
+from .scene import MpiPanoDepth, MpiLiftDepth, MpiMeasurePicture, MpiWrapPad, MpiWrapCrop, MpiWrapSoften, MpiWrapCutMerge
 from .grade import MpiGradeMatch, MpiGradeBack
 from .lipsync import MpiFaceTrackCrop, MpiFaceTrackPaste, MpiAudioMatchLoudness
 from .region import MpiRegionTrack
@@ -324,6 +324,7 @@ NODE_CLASS_MAPPINGS = {
     "MpiBrushTrain": MpiBrushTrain,
     "MpiPanoDepth": MpiPanoDepth,
     "MpiLiftDepth": MpiLiftDepth,
+    "MpiMeasurePicture": MpiMeasurePicture,
     "MpiWrapPad": MpiWrapPad,
     "MpiWrapCrop": MpiWrapCrop,
     "MpiWrapSoften": MpiWrapSoften,
@@ -480,6 +481,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MpiBrushTrain": "Mpi Brush Train",
     "MpiPanoDepth": "Mpi Pano Depth",
     "MpiLiftDepth": "Mpi Lift Depth",
+    "MpiMeasurePicture": "Mpi Measure Picture",
     "MpiWrapPad": "Mpi Wrap Pad",
     "MpiWrapCrop": "Mpi Wrap Crop",
     "MpiWrapSoften": "Mpi Wrap Soften",

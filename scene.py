@@ -4,6 +4,7 @@ in scene3d/moge, weights from models/moge/), and the 360 wrap helpers its graphs
 Depth crosses to the host app as a raw little-endian float32 file (H rows of W values, no header)
 under output/scenes/; each depth node returns that file's path, like MpiBrushTrain's .ply."""
 import hashlib
+import json
 import os
 
 import cv2
@@ -16,6 +17,7 @@ import folder_paths  # type: ignore
 
 from .help_funcs import resolve_input_file
 from .scene3d.lift import ground_depth, lift_depth
+from .scene3d.measure import fit_floor, height_map
 from .scene3d.moge.model import MoGeModel
 from .scene3d.moge.panorama import panorama_depth
 from .scene3d.wrap import pad_at_scale, wrap_crop, wrap_cut_merge, wrap_pad, wrap_soften
@@ -172,6 +174,52 @@ class MpiLiftDepth:
             depth, _a, _b, rel = lift_depth(zm.float(), zc, floor=floor)
             depth = depth.cpu().numpy()
         return (_save_f32(depth, "lift_depth"), rel)
+
+
+class MpiMeasurePicture:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE", {"tooltip": "One picture of a place, taken at eye level."}),
+                "model": (_moge_files(), {"tooltip": "MoGe v1 weights in models/moge/."}),
+                "eye_height": ("FLOAT", {"default": 1.6, "min": 0.2, "max": 20.0, "step": 0.01,
+                                         "tooltip": "How high the camera stood, metres: it sets the scale."}),
+                "floor": ("STRING", {"default": "", "tooltip": (
+                    "A pixel box of bare floor 'u0,v0,u1,v1' to fit the floor to. Empty = the bottom "
+                    "quarter, wrong when a counter or a table fills it.")}),
+                "resolution_level": ("INT", {"default": 9, "min": 0, "max": 9,
+                                             "tooltip": "MoGe detail, 0-9."}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("world_path", "info")
+    FUNCTION = "run"
+    CATEGORY = "MpiNodes/Scene"
+    DESCRIPTION = ("Measure a room from one picture (camera stage): MoGe v1 points, the floor plane, and the "
+                   "camera's eye height as the scale. Writes the metric point map (raw float32, H x W x 3: x right, "
+                   "y ahead along the floor, z up, metres from the floor under the camera; NaN = unknown) and a "
+                   "top-down height map PNG beside it under output/scenes/. info = JSON: fov, tilt, size, the "
+                   "floor box and fit, the plan file and its extent.")
+
+    def run(self, image, model, eye_height, floor, resolution_level):
+        box = [int(float(v)) for v in str(floor or "").replace(" ", "").split(",") if v]
+        if box and len(box) != 4:
+            raise ValueError(f"MpiMeasurePicture: floor must be 'u0,v0,u1,v1', got {floor!r}")
+        moge = _load_moge(model)
+        with _OnDevice(moge) as device:
+            with torch.no_grad():
+                r = moge.infer(image[0].permute(2, 0, 1).to(device), resolution_level=resolution_level)
+            pts = r["points"].float().cpu().numpy()
+            K = r["intrinsics"].float().cpu().numpy()
+        world, info = fit_floor(pts, K, eye_height, box or None)
+        path = _save_f32(world, "measure")
+        plan, extent = height_map(world)
+        plan_path = path[:-len(".f32")] + "plan.png"
+        plan.save(plan_path)
+        info.update(world=os.path.basename(path), plan=os.path.basename(plan_path), plan_extent=extent)
+        return (path, json.dumps(info))
 
 
 class MpiWrapPad:

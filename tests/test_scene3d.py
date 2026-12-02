@@ -234,6 +234,50 @@ def test_merge_panorama_depth_of_a_constant_room_is_flat():
     assert depth.std() / depth.mean() < 1e-3  # zero gradients everywhere -> one depth
 
 
+def _room_points(h=2.5, pitch=10.0, wall=8.0, W=64, H=48):
+    """MoGe-like points (OpenCV camera, arbitrary scale) of a floor h below the camera and a far wall `wall` ahead
+    along the floor, the camera pitched down `pitch` degrees, horizontal fov 90."""
+    t = np.radians(pitch)
+    up = np.array([0.0, -np.cos(t), -np.sin(t)])
+    fwd = np.array([0.0, -np.sin(t), np.cos(t)])          # the floor direction ahead, in camera coords
+    f = W / 2
+    u, v = np.meshgrid(np.arange(W) + 0.5, np.arange(H) + 0.5)
+    rays = np.stack([(u - W / 2) / f, (v - H / 2) / f, np.ones_like(u)], -1)
+    t_floor = np.where(rays @ up < -1e-6, -h / np.minimum(rays @ up, -1e-6), np.inf)
+    t_wall = np.where(rays @ fwd > 1e-6, wall / np.maximum(rays @ fwd, 1e-6), np.inf)
+    pts = rays * np.minimum(t_floor, t_wall)[..., None]
+    K = np.array([[0.5, 0, 0.5], [0, 0.5 * W / H, 0.5], [0, 0, 1]])   # MoGe's normalised intrinsics
+    return pts.astype(np.float32), K
+
+
+def test_measure_fit_floor_recovers_frame_and_scale():
+    from scene3d.measure import fit_floor
+    pts, K = _room_points(h=2.5, pitch=10.0, wall=8.0)
+    pts[0, 0] = np.nan
+    world, info = fit_floor(pts, K, eye=1.6)
+    assert abs(info["fov"] - 90.0) < 0.01 and abs(info["tilt"] + 10.0) < 0.1
+    assert np.isnan(world[0, 0]).all()
+    floor = world[-1]                                      # the bottom row is floor
+    assert np.abs(floor[:, 2]).max() < 1e-3
+    assert abs(np.nanmedian(world[:20, :, 1]) - 8.0 * 1.6 / 2.5) < 0.05   # the wall, in metres
+    assert abs(world[-1, 32, 0]) < 0.05                    # straight ahead = x 0
+    assert info["floor_fit"] > 0.95
+
+
+def test_measure_floor_box_and_height_map():
+    from scene3d.measure import fit_floor, height_map
+    pts, K = _room_points()
+    world, info = fit_floor(pts, K, eye=1.6, floor=(0, 40, 64, 48))
+    assert info["floor_box"] == [0, 40, 64, 48]
+    img, ext = height_map(world)
+    assert img.size[0] > 0 and ext["cell"] == 0.05 and ext["x"][0] <= -1.0 and ext["y"][0] == 0.0
+    try:
+        fit_floor(pts, K, floor=(0, 0, 2, 2))
+        assert False, "a tiny floor box must refuse"
+    except ValueError:
+        pass
+
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for name, fn in tests:
