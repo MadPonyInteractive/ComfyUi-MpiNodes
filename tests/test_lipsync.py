@@ -9,7 +9,8 @@ import sys
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from lipsync import gated_level_db, lab_to_rgb, match_loudness, rgb_to_lab, track_crop, track_paste  # noqa: E402
+from lipsync import (_LIPS_MIN_SHARE, _blobs, gated_level_db, lab_to_rgb, match_loudness, rgb_to_lab,  # noqa: E402
+                     track_crop, track_paste)
 
 N, H, W = 9, 300, 400
 
@@ -77,6 +78,34 @@ def test_a_stray_face_pixel_far_away_does_not_move_the_crop():
     _, b, ib, _ = track_crop(img, stray, lips, size=128, zoom=True)
     assert ia["sides"] == ib["sides"] and ia["origins"] == ib["origins"]
     assert torch.equal(a, b)
+
+
+def test_a_mouth_speck_above_the_lips_does_not_move_the_cut():
+    img, face, lips = _clip()
+    speck = lips.clone()
+    for i in range(1, N, 2):  # SAM3 left 1-2 px specks 50-110 px above the streamer's lips on half her frames (STR1)
+        speck[i, 20 + 15, 40 + 3 * i + 20] = 1
+    _, a, _, la = track_crop(img, face, lips, size=128, zoom=False)
+    _, b, _, lb = track_crop(img, face, speck, size=128, zoom=False)
+    assert torch.equal(a, b) and torch.equal(la, lb)
+
+
+def test_an_open_mouths_two_lips_both_count_and_a_speck_does_not():
+    m = torch.zeros(H, W, dtype=torch.bool)
+    m[100:106, 100:140] = True  # upper lip
+    m[120:126, 100:140] = True  # lower lip, 14 px below: an open mouth
+    m[60, 120] = True  # a speck
+    kept = _blobs(m, _LIPS_MIN_SHARE)
+    assert kept[100:106, 100:140].all() and kept[120:126, 100:140].all() and not kept[60, 120]
+
+
+def test_the_cut_is_smoothed_over_frames():
+    img, face, lips = _clip()
+    tall = lips.clone()
+    tall[4, 20 + 30:20 + 42, 40 + 12 + 5:40 + 12 + 15] = 1  # frame 4 only: the lips' top 12 px higher
+    _, mask, _, _lf = track_crop(img, face, tall, size=128, zoom=False)
+    top = lambda m: int(torch.nonzero(m.any(1)).flatten()[0])
+    assert abs(top(mask[4]) - top(mask[3])) <= 2, (top(mask[3]), top(mask[4]))  # unsmoothed: ~9 crop px
 
 
 def test_no_face_raises():

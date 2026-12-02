@@ -10,6 +10,7 @@ FACE_CROP = "MPI_FACE_CROP"
 _MIN_PX = 20  # a mask with fewer pixels than this on a frame is "no face on this frame"
 _GRADE_FRAMES = 3
 _LIPS_FREE_GROW = 40  # px at a 512 crop: the bench's lips-free guide mask (MPI-538 fix A4)
+_LIPS_MIN_SHARE = 0.1  # a mouth-mask blob under this share of the biggest is a speck, not lip (an open mouth's two lips stay)
 
 
 def _box(m):
@@ -21,13 +22,9 @@ def _box(m):
     return int(xs[0]), int(ys[0]), int(xs[-1]), int(ys[-1])
 
 
-def _face_box(m):
-    """_box of the face's largest blob only. A stray mask pixel far from the face (SAM3 left one on i2v_006's last
-    frame, 440 px away) stretched the box across the frame, and the smoothing spread that over the last 4 frames:
-    the zoom crop leapt out, the face shrank in it and the re-made jaw fell apart (MPI-538, LipSync 15).
-    Blobs are found at a quarter of the size, grown by one cell, so pieces a few px apart stay one face."""
-    if int(m.sum()) < _MIN_PX:
-        return None
+def _blobs(m, min_share=None):
+    """m with only its largest blob (min_share None), or every blob at least min_share of the largest one's size.
+    Blobs are found at a quarter of the size, grown by one cell, so pieces a few px apart stay one blob."""
     h, w = m.shape
     low = F.max_pool2d(m[None, None].float(), 4, 4, ceil_mode=True)
     low = F.max_pool2d(low, 3, 1, 1)[0, 0]
@@ -37,9 +34,25 @@ def _face_box(m):
         if torch.equal(nxt, lab):
             break
         lab = nxt
-    ids, counts = torch.unique(lab[low > 0], return_counts=True)
-    keep = (lab == ids[counts.argmax()]).repeat_interleave(4, 0).repeat_interleave(4, 1)[:h, :w]
-    return _box(m & keep)
+    lab = lab.repeat_interleave(4, 0).repeat_interleave(4, 1)[:h, :w]
+    ids, counts = torch.unique(lab[m], return_counts=True)  # each blob's size in real mask pixels
+    keep_ids = ids[counts.argmax()][None] if min_share is None else ids[counts >= min_share * counts.max()]
+    return m & torch.isin(lab, keep_ids)
+
+
+def _face_box(m):
+    """_box of the face's largest blob only. A stray mask pixel far from the face (SAM3 left one on i2v_006's last
+    frame, 440 px away) stretched the box across the frame, and the smoothing spread that over the last 4 frames:
+    the zoom crop leapt out, the face shrank in it and the re-made jaw fell apart (MPI-538, LipSync 15)."""
+    if int(m.sum()) < _MIN_PX:
+        return None
+    return _box(_blobs(m))
+
+
+def _smooth(a):
+    """Mean over 7 frames, edges held: (n, k) -> (n, k)."""
+    pad = np.pad(a, ((3, 3), (0, 0)), mode="edge")
+    return np.stack([np.convolve(pad[:, c], np.ones(7) / 7, mode="valid") for c in range(a.shape[1])], 1)
 
 
 def _masks(mask, n, h, w):
@@ -74,7 +87,11 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
     The mask is the face from a cut line down, plus the lips, grown by 12% of the face. The cut sits top_cut of
     the way from the lips' top up to the face's top (0.35 reaches the nose; ~0.1 is just above the lips, for
     cartoon faces whose big eyes sit low). hard_cut re-cuts after the grow, which pushes the edge back up.
-    The mouth mask may hold every tracked object: only its pixels inside the face's box count.
+    The mouth mask may hold every tracked object: only its pixels inside the face's box count, and of those only
+    the lips' own blobs (any blob under _LIPS_MIN_SHARE of the biggest is dropped): SAM3 leaves 1-2 px specks
+    50-110 px above the lips on some frames, and the lips' top jumped up to them, putting the cut on the eyes on
+    half of a streamer's frames (MPI-538, STR1). The cut is smoothed over 7 frames like the box, so it no longer
+    jumps between frames.
     Frames with no face get an empty mask and an interpolated crop.
     Also returned: the lips-free mask, 1 everywhere but 0 over the lips grown by 40 px at 512 (scaled with size),
     for source frames used as LTXVAddGuide keyframes: they hold the head and jaw, the lips stay free."""
@@ -88,9 +105,20 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
     if not idx:
         raise ValueError("MpiFaceTrackCrop: no face found in any frame. The face must be visible and facing the camera.")
     arr = np.array([fb[i] for i in idx], float)
-    full = np.stack([np.interp(range(n), idx, arr[:, k]) for k in range(4)], 1)
-    pad = np.pad(full, ((3, 3), (0, 0)), mode="edge")
-    sm = np.stack([np.convolve(pad[:, c], np.ones(7) / 7, mode="valid") for c in range(4)], 1)
+    sm = _smooth(np.stack([np.interp(range(n), idx, arr[:, k]) for k in range(4)], 1))
+
+    def lips_at(i):
+        x0, y0, x1, y1 = fb[i]
+        inbox = torch.zeros(h, w, dtype=torch.bool)
+        inbox[y0:y1 + 1, x0:x1 + 1] = True
+        lips = mouth[i] & inbox
+        return _blobs(lips, _LIPS_MIN_SHARE) if int(lips.sum()) >= _MIN_PX else lips
+
+    cuts = []
+    for i in idx:
+        lb, (_, y0, _, y1) = _box(lips_at(i)), fb[i]
+        cuts.append(lb[1] - top_cut * (lb[1] - y0) if lb else (y0 + y1) / 2)
+    cut_sm = _smooth(np.interp(range(n), idx, cuts)[:, None])[:, 0]
     fw, fh = sm[:, 2] - sm[:, 0], sm[:, 3] - sm[:, 1]
     fs = np.maximum(fw, fh)
     if zoom:
@@ -111,15 +139,11 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
         m = torch.zeros(s, s)
         lc = torch.zeros(s, s)
         if fb[i] is not None:
-            x0, y0, x1, y1 = fb[i]
-            inbox = torch.zeros(h, w, dtype=torch.bool)
-            inbox[y0:y1 + 1, x0:x1 + 1] = True
-            lips = mouth[i] & inbox
-            lb = _box(lips)
-            cut = int(lb[1] - top_cut * (lb[1] - y0)) if lb else (y0 + y1) // 2
+            lips = lips_at(i)
+            cut = int(cut_sm[i])
             fm = face[i].clone()
             fm[:cut] = False
-            if lb:
+            if _box(lips):
                 fm |= lips
             m = fm[y:y + s, x:x + s].float()
             lc = lips[y:y + s, x:x + s].float()
