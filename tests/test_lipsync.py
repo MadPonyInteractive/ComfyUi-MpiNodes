@@ -140,6 +140,31 @@ def test_paste_keeps_outside_and_grades_the_inside_back():
     assert float(src_l - rgb_to_lab(raw[i, y:y + s, x:x + s])[m][:, 0].mean()) > 3.0
 
 
+def test_keep_light_keeps_the_sources_light_and_the_renders_detail():
+    # A face lit blue from the left (a smooth ramp: the light) and a neutral re-render carrying fine detail
+    # (an 8 px checker): the paste must keep the ramp, per pixel, and add only the checker (MPI-557).
+    n, size, s, x0 = 3, 200, 128, 36
+    xs = torch.linspace(0, 1, size)
+    img = torch.full((n, size, size, 3), 0.3)
+    img[..., 2] = 0.3 + 0.4 * (1 - xs)  # blue falls off left to right
+    yy, xx = torch.meshgrid(torch.arange(s), torch.arange(s), indexing="ij")
+    detail = (((yy // 4) + (xx // 4)) % 2).float() * 0.1 - 0.05
+    gen = (0.5 + detail)[None, ..., None].expand(n, s, s, 3).clone()
+    mask = torch.zeros(n, s, s)
+    mask[:, 32:96, 32:96] = 1
+    info = {"sides": [s] * n, "origins": [(x0, x0)] * n}
+    out = track_paste(img, gen, mask, info, keep_light=True)
+    graded = track_paste(img, gen, mask, info, color_match=True)
+    a, b = x0 + 40, x0 + 88  # the mask's inside, clear of the feathered edge
+    want = img[:, a:b, a:b] + detail[40:88, 40:88][None, ..., None]
+    assert (out[:, a:b, a:b] - want).abs().max() < 0.01  # the source's light + only the render's detail
+    assert torch.equal(out[:, :, :x0], img[:, :, :x0])  # outside the square untouched
+    # the blue ramp across the face survives keep_light; the one grade flattens it
+    ramp = float(img[0, 64, a, 2] - img[0, 64, b - 1, 2])
+    assert abs(float(out[0, 64, a, 2] - out[0, 64, b - 1, 2]) - ramp) < 0.11  # 0.1 = the checker's swing
+    assert abs(float(graded[:, a:b, a:b, 2].mean(1)[:, :8].mean() - graded[:, a:b, a:b, 2].mean(1)[:, -8:].mean())) < 0.02
+
+
 def test_paste_keeps_the_shortest_count():
     img, face, lips = _clip()
     crop, mask, info, _lf = track_crop(img, face, lips, size=128, zoom=False)

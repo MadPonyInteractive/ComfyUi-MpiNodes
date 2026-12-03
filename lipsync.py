@@ -193,7 +193,11 @@ def _blur(m, sigma):
     return F.conv2d(x, k.view(1, 1, -1, 1))[0, 0]
 
 
-def track_paste(images, generated, mask, info, color_match=True):
+def _blur_rgb(img, sigma):
+    return torch.stack([_blur(img[..., c], sigma) for c in range(img.shape[-1])], -1)
+
+
+def track_paste(images, generated, mask, info, color_match=True, keep_light=False):
     """Paste each generated crop back at its frame's square, only inside the mask (edge feathered by side/80).
 
     color_match: a video model hands the lower face back ~5 L darker than the source. ONE LAB mean/std transfer
@@ -201,6 +205,10 @@ def track_paste(images, generated, mask, info, color_match=True):
     the same face) and held for the whole clip; a per-frame or ring fit only halved the seam (MPI-538 runs.md).
     With a zooming crop, frames whose face is under half its largest size are skipped as the reference: a tiny
     blurry face graded the rest of the clip lighter.
+    keep_light: instead of that one grade, each frame keeps the SOURCE's light and colour and takes only the
+    render's detail: blur(source) + (render - blur(render)), blur sigma = side/32. One grade cannot follow a face
+    walking from white light into blue, nor keep a coloured rim on one side of it (Video Detailer, MPI-557).
+    Wins over color_match.
     Frame counts may differ (a video model rounds its length): the shortest wins."""
     src = images[..., :3].float().cpu()
     gen = generated[..., :3].float().cpu()
@@ -218,7 +226,7 @@ def track_paste(images, generated, mask, info, color_match=True):
     on = [bool(m.any()) for m in mbs]
 
     grade = None
-    if color_match and any(on):
+    if color_match and not keep_light and any(on):
         big = max(sides[i] for i in range(n) if on[i])
         ref = [i for i in range(n) if on[i] and sides[i] >= big / 2][:_GRADE_FRAMES]
         st = []
@@ -239,6 +247,9 @@ def track_paste(images, generated, mask, info, color_match=True):
         if grade is not None:
             mg, k, ms = grade
             gi = lab_to_rgb((rgb_to_lab(gi) - mg) * k + ms)
+        if keep_light:
+            sigma = max(1.0, s / 32)
+            gi = (_blur_rgb(out[i, y:y + s, x:x + s], sigma) + gi - _blur_rgb(gi, sigma)).clamp(0, 1)
         m = _blur(mbs[i].float(), max(2.0, s / 80))[..., None]
         out[i, y:y + s, x:x + s] = gi * m + out[i, y:y + s, x:x + s] * (1 - m)
     return out.clamp_(0.0, 1.0)
@@ -287,7 +298,10 @@ class MpiFaceTrackPaste:
                 "mask": ("MASK", {"tooltip": "MpiFaceTrackCrop's mask: only this part of the crop is pasted."}),
                 "crop_info": (FACE_CROP,),
                 "color_match": ("BOOLEAN", {"default": True, "tooltip": "Grade the re-render to the source inside the mask, measured on the first masked frames."}),
-            }
+            },
+            "optional": {
+                "keep_light": ("BOOLEAN", {"default": False, "tooltip": "Keep the source's light and colour on every frame and take only the re-render's detail (frequency separation, blur = side/32). For a face moving through changing or coloured light. Overrides color_match."}),
+            },
         }
 
     RETURN_TYPES = ("IMAGE",)
@@ -296,12 +310,13 @@ class MpiFaceTrackPaste:
     DESCRIPTION = (
         "Paste re-rendered face crops back into the full video at the squares MpiFaceTrackCrop cut, only inside "
         "its mask with a feathered edge, after one LAB colour match measured on the first masked frames. "
+        "keep_light instead keeps the source's light on every frame and takes only the re-render's detail. "
         "Mismatched frame counts keep the shortest."
     )
     FUNCTION = "doit"
 
-    def doit(self, images, generated, mask, crop_info, color_match=True):
-        return (track_paste(images, generated, mask, crop_info, color_match),)
+    def doit(self, images, generated, mask, crop_info, color_match=True, keep_light=False):
+        return (track_paste(images, generated, mask, crop_info, color_match, keep_light),)
 
 
 def gated_level_db(waveform, rate):
