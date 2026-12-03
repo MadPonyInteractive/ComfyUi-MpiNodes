@@ -8,14 +8,94 @@ detection misses, the user clicks the thing on that frame (the seek bar) and the
 known frames; a miss with no known frame on one side holds and is reported, so the app can ask for a click there.
 The output square has ONE side for the whole clip: a crop that changes size between frames ghosts in LTX's
 temporal chunks (bench D4k). Feed it to MpiFaceTrackCrop as face_mask (zoom off is not needed: its size is fixed).
+PIXEL FOLLOW (optional `images`): where detection finds nothing near, the square follows the pixels from the frame
+before, as DaVinci's tracker does - so a click where SAM3 lost the thing carries on from there (an anime writing hand
+SAM3 never saw after f66 was followed from one click to the clip's end, and stopped where it was covered: bench
+MPI-557 research/pixel-follow).
 numpy + scipy + torch only, no ComfyUI import, so tests/test_region.py loads this file as it is."""
 import json
 
 import numpy as np  # type: ignore
 import scipy.ndimage  # type: ignore
 import torch  # type: ignore
+import torch.nn.functional as F  # type: ignore
 
 _SIDE_PERCENTILE = 90  # the square fits the thing at its large size, not one odd frame
+_GATE = 0.55       # pixel follow: a match under this = the thing is hidden or gone, stop
+_FAR_GATE = 0.75   # ...and a match beyond the near window must be this sure (a wide search finds look-alikes)
+_LUMA = torch.tensor([0.299, 0.587, 0.114], dtype=torch.float64)
+
+
+def _ncc(win, tpl):
+    """Normalised cross-correlation of tpl at every valid place in win (both 2-D float64): skimage match_template."""
+    t = tpl - tpl.mean()
+    tn = torch.sqrt((t * t).sum())
+    k = t[None, None]
+    ones = torch.ones_like(k)
+    w = win[None, None]
+    num = F.conv2d(w, k)[0, 0]
+    s1 = F.conv2d(w, ones)[0, 0]
+    s2 = F.conv2d(w * w, ones)[0, 0]
+    den = torch.sqrt((s2 - s1 * s1 / t.numel()).clamp_min(0)) * tn
+    return torch.where(den > 1e-6, num / den.clamp_min(1e-6), torch.zeros_like(num))
+
+
+class _Follower:
+    """Follows a small patch frame to frame. The patch is ~1/19 of the short side (40 px at 768): a bigger one is
+    mostly the still background and sticks to it, a smaller one has too little texture (bench). Score = 0.7 x the
+    previous frame's patch + 0.3 x the anchor's (the last click or detection), so it cannot drift far; NEAR window
+    first, FAR (max_jump) only when nothing near holds, at a stricter gate."""
+
+    def __init__(self, images, h, w, max_jump):
+        self.images, self.h, self.w, self.max_jump = images, h, w, int(max_jump)
+        self.side = int(min(max(round(min(h, w) / 19), 24), 64, h, w))
+        self._cache = {}
+
+    def lum(self, i):
+        if i not in self._cache:
+            if len(self._cache) > 2:  # only the frame before and this one are ever needed: a 2432x1408 clip is 27 MB a frame
+                self._cache.pop(next(iter(self._cache)))
+            y = self.images[i, ..., :3].to(torch.float64).cpu() @ _LUMA * 255.0
+            if tuple(y.shape) != (self.h, self.w):
+                y = F.interpolate(y[None, None], size=(self.h, self.w), mode="bilinear", align_corners=False)[0, 0]
+            self._cache[i] = y
+        return self._cache[i]
+
+    def _box(self, x, y, r):
+        half = self.side // 2
+        x0, y0 = int(max(round(x) - r - half, 0)), int(max(round(y) - r - half, 0))
+        x1, y1 = int(min(round(x) + r + half, self.w)), int(min(round(y) + r + half, self.h))
+        return x0, y0, x1, y1
+
+    def patch(self, i, x, y):
+        s = self.side
+        x0 = int(min(max(round(x) - s // 2, 0), self.w - s))
+        y0 = int(min(max(round(y) - s // 2, 0), self.h - s))
+        return self.lum(i)[y0:y0 + s, x0:x0 + s]
+
+    def follow(self, j, pj, i, anchor):
+        """The thing at frame j sat at pj; where is it on frame i? anchor = (frame, (x, y)) of the last click or
+        detection. Returns (x, y), or None (hidden, gone, or off the frame)."""
+        prev, first = self.patch(j, *pj), self.patch(anchor[0], *anchor[1])
+        img = self.lum(i)
+        half = self.side // 2
+
+        def best(r):
+            x0, y0, x1, y1 = self._box(pj[0], pj[1], r)
+            win = img[y0:y1, x0:x1]
+            if win.shape[0] < self.side or win.shape[1] < self.side:
+                return -1.0, None
+            sc = 0.7 * _ncc(win, prev) + 0.3 * _ncc(win, first)
+            k = int(torch.argmax(sc))
+            iy, ix = divmod(k, sc.shape[1])
+            return float(sc[iy, ix]), (float(x0 + ix + half), float(y0 + iy + half))
+
+        s, p = best(half + self.max_jump // 4)
+        if s < _GATE:
+            s2, p2 = best(self.max_jump)
+            if s2 >= _FAR_GATE:
+                s, p = s2, p2
+        return p if s >= _GATE else None
 
 
 def _blobs(m, min_area):
@@ -50,15 +130,21 @@ def _parse_clicks(clicks, n, w, h):
     return out
 
 
-def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5):
+def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5, images=None, side=0):
     """masks: (N, H, W) per-frame detections (SAM3_Detect "<thing>:N", union). clicks: [{"frame", "x", "y"}] in
     pixels of the frame (JSON string or list); the first one picks the thing, later ones fix frames where it was
-    missed or the wrong one was taken. Returns (square (N, H, W) float, picked (N, H, W) float, report dict).
-    report["frames"][i]["how"]: found | click | slide | held. report["held"] = frames to ask the user to click."""
+    missed or the wrong one was taken. images: the clip (N, H, W, C) or None; with it, a frame with no detection
+    near follows the pixels from the frame before (how "pixel"). side > 0: the square's side, as given (the app
+    sends the Track pass's, so every section of one clip gets one size and a section with no detection still has
+    one); 0 = measured from the detections. Returns (square (N, H, W) float, picked (N, H, W) float, report dict).
+    report["frames"][i]["how"]: found | click | pixel | slide | held. report["held"] = frames to ask the user to
+    click."""
     m = (masks if masks.dim() == 3 else masks.unsqueeze(0)).float().cpu().numpy() > 0.5
     n, h, w = m.shape
     keys = _parse_clicks(clicks, n, w, h)
     cands = [_blobs(m[i], min_area) for i in range(n)]
+    look = _Follower(images, h, w, max_jump) if images is not None and images.shape[0] >= n else None
+    anchor = None  # (frame, (x, y)) of the last click or detection on the current pass: pixel follow's reference
 
     pos = [None] * n       # (cx, cy) per known frame
     pick = [None] * n      # blob id picked on that frame (None = click with no blob under it, or a miss)
@@ -66,6 +152,7 @@ def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5):
     sides = []
 
     def at_click(i):
+        nonlocal anchor
         x, y = keys[i]
         r, q = int(round(y)), int(round(x))
         hit = [c for c in cands[i] if c[4][0].start <= r < c[4][0].stop and c[4][1].start <= q < c[4][1].stop
@@ -80,8 +167,11 @@ def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5):
         else:
             pos[i] = (x, y)
         how[i] = "click"
+        anchor = (i, pos[i])
 
-    def step(i, last):
+    def step(i, last, j):
+        """Frame i, coming from frame j (the one before it on this pass)."""
+        nonlocal anchor
         if i in keys:
             at_click(i)
             return pos[i]
@@ -90,6 +180,14 @@ def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5):
             if np.hypot(near[1] - last[0], near[2] - last[1]) <= max_jump:
                 pick[i], pos[i], how[i] = near[0], (near[1], near[2]), "found"
                 sides.append(near[3])
+                anchor = (i, pos[i])
+                return pos[i]
+        # Nothing detected near: follow the pixels from frame j, only while j itself was placed (a click, a
+        # detection or a followed frame) - once it is lost, it stays lost until a detection or a click.
+        if look is not None and pos[j] is not None and anchor is not None:
+            p = look.follow(j, pos[j], i, anchor)
+            if p is not None:
+                pos[i], how[i] = p, "pixel"
                 return pos[i]
         return last  # a miss: keep looking near the last known place
 
@@ -97,12 +195,13 @@ def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5):
     at_click(first)
     last = pos[first]
     for i in range(first + 1, n):
-        last = step(i, last)
+        last = step(i, last, i - 1)
+    anchor = (first, pos[first])
     last = pos[first]
     for i in range(first - 1, -1, -1):
-        last = step(i, last)
+        last = step(i, last, i + 1)
 
-    if not sides:
+    if not sides and not side > 0:
         raise ValueError("MpiRegionTrack: nothing detected at the click - click on the thing itself, or check the words")
     known = [i for i in range(n) if pos[i] is not None]
     cent = np.zeros((n, 2))
@@ -123,7 +222,7 @@ def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5):
     # where the thing was going and left it at the crop's edge on frame 0 (bench D4w, a fast hand).
     r = max(0, int(smooth) // 2)
     sm = np.array([cent[i - min(r, i, n - 1 - i):i + min(r, i, n - 1 - i) + 1].mean(0) for i in range(n)])
-    side = int(min(np.percentile(sides, _SIDE_PERCENTILE), w, h))
+    side = int(min(side if side > 0 else np.percentile(sides, _SIDE_PERCENTILE), w, h))
     square = torch.zeros(n, h, w)
     picked = torch.zeros(n, h, w)
     for i in range(n):
@@ -152,6 +251,10 @@ class MpiRegionTrack:
                 "max_jump": ("INT", {"default": 120, "min": 8, "max": 4096, "tooltip": "Farthest (px) the thing may move between frames; a nearer detection than this or it counts as missed."}),
                 "smooth": ("INT", {"default": 5, "min": 1, "max": 31, "tooltip": "Frames the square's centre is averaged over, so it does not shake."}),
             },
+            "optional": {
+                "images": ("IMAGE", {"tooltip": "The clip's frames. With them, a frame where the detection finds nothing near follows the pixels from the frame before (like DaVinci's tracker), until the thing is hidden or gone. Without them, such a frame slides or holds as before."}),
+                "side": ("INT", {"default": 0, "min": 0, "max": 8192, "tooltip": "The square's side in px. 0 = measured from the detections. Give the whole clip's side when tracking a piece of it, so every piece gets one size and a piece with no detection still has one."}),
+            },
         }
 
     RETURN_TYPES = ("MASK", "MASK", "STRING")
@@ -165,6 +268,6 @@ class MpiRegionTrack:
     )
     FUNCTION = "doit"
 
-    def doit(self, masks, clicks, min_area, max_jump, smooth):
-        square, picked, report = region_track(masks, clicks, min_area, max_jump, smooth)
+    def doit(self, masks, clicks, min_area, max_jump, smooth, images=None, side=0):
+        square, picked, report = region_track(masks, clicks, min_area, max_jump, smooth, images, side)
         return square, picked, json.dumps(report)

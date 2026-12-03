@@ -112,6 +112,65 @@ def test_no_click_raises():
         raise AssertionError("no raise")
 
 
+def _textured_clip(hide_from=None):
+    """A still noise background and a 20x20 noise 'hand' walking right 5 px a frame from x=60 (as hand A), the
+    clip as IMAGE (N, H, W, 3). hide_from: from that frame on the hand is gone (background only)."""
+    g = torch.Generator().manual_seed(7)
+    bg = torch.rand(H, W, generator=g)
+    hand = torch.rand(20, 20, generator=g)
+    frames = torch.zeros(N, H, W, 3)
+    for i in range(N):
+        f = bg.clone()
+        if hide_from is None or i < hide_from:
+            f[90:110, 50 + 5 * i:70 + 5 * i] = hand
+        frames[i] = f[..., None].expand(H, W, 3)
+    return frames
+
+
+def _seen_until(k):
+    """Hand A detected on frames 0..k-1 only (SAM3 lost it after)."""
+    m = torch.zeros(N, H, W)
+    for i in range(k):
+        m[i, 90:110, 50 + 5 * i:70 + 5 * i] = 1
+    return m
+
+
+def test_without_images_a_lost_hand_holds_as_before():
+    _, _, rep = region_track(_seen_until(4), [{"frame": 0, "x": 60, "y": 100}], min_area=50, smooth=1)
+    assert rep["held"] == list(range(4, N))
+
+
+def test_pixel_follow_carries_on_where_detection_stops():
+    _, _, rep = region_track(_seen_until(4), [{"frame": 0, "x": 60, "y": 100}], min_area=50, smooth=1,
+                             images=_textured_clip())
+    assert [f["how"] for f in rep["frames"][4:]] == ["pixel"] * (N - 4) and rep["held"] == []
+    for i in range(4, N):
+        assert abs(rep["frames"][i]["x"] - (59.5 + 5 * i)) <= 2, (i, rep["frames"][i]["x"])
+
+
+def test_pixel_follow_from_a_click_with_no_detection():
+    """DaVinci's way: the thing is never detected after the click; the click alone carries it on."""
+    m = _seen_until(3)
+    _, _, rep = region_track(m, [{"frame": 0, "x": 60, "y": 100}, {"frame": 6, "x": 90, "y": 100}], min_area=50,
+                             smooth=1, images=_textured_clip())
+    assert rep["frames"][6]["how"] == "click" and all(f["how"] == "pixel" for f in rep["frames"][7:])
+    assert abs(rep["frames"][N - 1]["x"] - (59.5 + 5 * (N - 1))) <= 2
+
+
+def test_pixel_follow_stops_when_the_thing_is_hidden():
+    _, _, rep = region_track(_seen_until(4), [{"frame": 0, "x": 60, "y": 100}], min_area=50, smooth=1,
+                             images=_textured_clip(hide_from=7))
+    assert [f["how"] for f in rep["frames"][4:7]] == ["pixel"] * 3
+    assert rep["held"] == list(range(7, N))
+
+
+def test_a_given_side_wins_and_needs_no_detection():
+    sq, _, rep = region_track(torch.zeros(N, H, W), [{"frame": 0, "x": 60, "y": 100}], smooth=1,
+                              images=_textured_clip(), side=30)
+    assert rep["side"] == 30 and int(sq[5].sum().sqrt()) == 30
+    assert all(f["how"] == "pixel" for f in rep["frames"][1:])
+
+
 def test_node_returns_json_report():
     sq, picked, rep = MpiRegionTrack().doit(_two_hands(), json.dumps([{"frame": 0, "x": 60, "y": 100}]), 50, 120, 5)
     assert sq.shape == (N, H, W) and picked.shape == (N, H, W) and json.loads(rep)["side"] == 20
