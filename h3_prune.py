@@ -303,3 +303,243 @@ def video_keep(frames, grid=H3_GRID, settings=VIDEO, drop=None):
     if not keep.any():
         keep.view(-1)[0] = True
     return keep.cpu()
+
+
+# ---------------------------------------------------------------------------
+# The model wrapper: drop the masked reference rows before the transformer runs
+# ---------------------------------------------------------------------------
+#
+# Core packs [text | keyframes | references | target audio | target video] into one sequence (PackedLayout). The
+# wrapper builds that dense layout as core would, removes the dropped `ref_img` rows from it and from the position
+# table (a kept row keeps its rope position, so the model still sees it where it was), and hands the shorter layout
+# to core's own forward. Only `_embed_and_pack` is patched, for the length of one forward: it embeds densely and
+# returns the kept rows. Everything after (modulation segments, sol-attn's chunking, the final layer) reads the
+# pruned layout's segments. Pictures pair with the image blocks in order, videos with the video blocks.
+
+KEY = "mpi_h3_prune"
+VISUAL = ("image", "video", "video_audio")
+_POOL = []
+
+
+def _log(msg):
+    print("[MpiH3PruneRefs] " + msg, flush=True)
+
+
+def _pool():
+    if not _POOL:
+        from concurrent.futures import ThreadPoolExecutor
+        _POOL.append(ThreadPoolExecutor(1, thread_name_prefix="h3_prune"))
+    return _POOL[0]
+
+
+def video_pixel_frames(latent_t):
+    """Pixel frames behind a reference video's latent_t (17n + 5 frames -> 5n + 2 token frames)."""
+    return 5 if latent_t <= 2 else (latent_t - 2) // 5 * 17 + 5
+
+
+def _fit(frames, tw, th):
+    """Frames as core hands them to the VAE: resized to the block's size with no crop (lanczos, core's own
+    `_resize`); a picture already at that size is left alone (P-H3's `_resize_to`)."""
+    if frames.shape[1] == th and frames.shape[2] == tw:
+        return frames[..., :3]
+    from comfy_extras.nodes_minimax_h3 import _resize
+    return _resize(frames, tw, th, "disabled")
+
+
+def block_keeps(blocks, images, videos, drop=VIDEO["drop"], dense_first=False):
+    """Visual reference blocks ({kind, latent_t, latent_h, latent_w}, core's order) + the pictures and videos
+    behind them -> per block a flat bool keep in (t, h, w) row order, or None to leave it dense."""
+    out, img_i, vid_i = [], 0, 0
+    for blk in blocks:
+        th, tw = blk["latent_h"] * 16, blk["latent_w"] * 16
+        if blk["kind"] == "image":
+            src = images[img_i] if img_i < len(images) else None
+            dense = dense_first and img_i == 0
+            img_i += 1
+            if src is None or dense:
+                out.append(None)
+                continue
+            keep = picture_keep(_fit(src[:1], tw, th))
+        else:
+            src = videos[vid_i] if vid_i < len(videos) else None
+            vid_i += 1
+            if src is None:
+                out.append(None)
+                continue
+            n = video_pixel_frames(blk["latent_t"])
+            if src.shape[0] < n:
+                raise ValueError(f"reference video {vid_i} has {src.shape[0]} frames, its conditioning used {n}")
+            keep = video_keep(_fit(src[:n], tw, th), drop=drop)
+            if keep.shape[0] != blk["latent_t"]:
+                raise ValueError(f"reference video {vid_i}: {keep.shape[0]} token frames, latent has {blk['latent_t']}")
+        out.append(keep.reshape(-1))
+    if img_i < len(images) or vid_i < len(videos):
+        _log(f"{len(images)} picture(s) / {len(videos)} video(s) wired, the conditioning has {img_i} / {vid_i}: "
+             "the extra ones are ignored")
+    return out
+
+
+def _shape(blk):
+    return (blk["kind"] == "image", blk.get("latent_t", 1), blk["latent_h"], blk["latent_w"])
+
+
+class PrunedLayout:
+    """A PackedLayout with the dropped reference rows removed; positions of the kept rows unchanged."""
+
+    def __init__(self, dense, keep):
+        self.dense = dense
+        self.keep = keep
+        new_index = torch.cumsum(keep.long(), 0) - 1
+        self.seq_len = int(keep.sum())
+        self.position_ids = dense.position_ids[keep]
+        img_kept = keep[dense.img_pos]
+        self.img_pos = new_index[dense.img_pos[img_kept]]
+        self.img_update = dense.img_update[img_kept]
+        aud_kept = keep[dense.audio_pos]
+        self.audio_pos = new_index[dense.audio_pos[aud_kept]]
+        self.audio_update = dense.audio_update[aud_kept]
+        self.signature = dense.signature
+        segs, off = [], 0
+        for a, b, kind in dense.segments:
+            n = int(keep[a:b].sum())
+            segs.append((off, off + n, kind))
+            off += n
+        self.segments = segs
+        self._keep_dev = {}
+
+    def keep_on(self, device):
+        if device not in self._keep_dev:
+            self._keep_dev[device] = self.keep.to(device)
+        return self._keep_dev[device]
+
+
+class PruneWrapper:
+    """DIFFUSION_MODEL wrapper. `keeps` is a Future of block_keeps' list (or the list itself); `expect` the
+    _shape of each visual reference block it was computed for."""
+
+    def __init__(self, keeps, expect):
+        self._keeps = keeps
+        self.expect = list(expect)
+        self.cache = {}
+
+    def keeps(self):
+        if not isinstance(self._keeps, list):
+            import time
+            t0 = time.perf_counter()
+            self._keeps = self._keeps.result()
+            waited = time.perf_counter() - t0
+            if waited > 0.05:
+                _log(f"waited {waited:.1f} s for the reference masks")
+        return self._keeps
+
+    def pruned(self, dense, refs):
+        key = (dense.signature, tuple(dense.segments))
+        if key in self.cache:
+            return self.cache[key]
+        shapes = [_shape(b) for b in refs if b["kind"] in VISUAL]
+        if shapes != self.expect:
+            raise RuntimeError("MpiH3PruneRefs: the references being sampled are not the ones in the conditioning "
+                               f"wired into it ({shapes} vs {self.expect})")
+        ref_segs = [(a, b) for a, b, kind in dense.segments if kind == "ref_img"]
+        keep = torch.ones(dense.seq_len, dtype=torch.bool)
+        for (a, b), k in zip(ref_segs, self.keeps()):
+            if k is not None:
+                if k.numel() != b - a:
+                    raise RuntimeError(f"MpiH3PruneRefs: mask of {k.numel()} tokens for {b - a} reference rows")
+                keep[a:b] = k
+        layout = PrunedLayout(dense, keep)
+        before = sum(b - a for a, b in ref_segs)
+        after = sum(b - a for a, b, kind in layout.segments if kind == "ref_img")
+        _log(f"sequence {dense.seq_len} -> {layout.seq_len} rows (reference rows {before} -> {after})")
+        self.cache[key] = layout
+        return layout
+
+    def __call__(self, executor, x, timestep, context, transformer_options, *args, minimax_payload=None, **kwargs):
+        model = executor.class_obj
+        payload = minimax_payload or {}
+        refs = payload.get("refs") or ()
+        if not any(b["kind"] in VISUAL for b in refs) or not hasattr(model, "_embed_and_pack"):
+            return executor(x, timestep, context, transformer_options, *args, minimax_payload=minimax_payload, **kwargs)
+        from comfy.ldm.minimax.model import PackedLayout
+        import comfy.ldm.common_dit
+        av = isinstance(x, (list, tuple))  # the video model takes [video, audio], the image model one latent
+        video = comfy.ldm.common_dit.pad_to_patch_size(x[0] if av else x, model.patch_size)
+        sig = (context.shape[1], video.shape[2], video.shape[3], video.shape[4], x[1].shape[-1] if av else 0)
+        dense = payload.get("layout")
+        if not isinstance(dense, PackedLayout) or dense.signature != sig:
+            dense = PackedLayout(*sig, keyframes=payload.get("keyframes"), refs=refs)
+        layout = self.pruned(dense, refs)
+        payload = dict(payload)
+        payload["layout"] = layout
+        orig = model._embed_and_pack
+
+        def embed_and_pack(video_x, audio_x, ctx, lay, pl, opts):
+            if isinstance(lay, PrunedLayout):
+                h = orig(video_x, audio_x, ctx, lay.dense, pl, opts)
+                return h[lay.keep_on(h.device)]
+            return orig(video_x, audio_x, ctx, lay, pl, opts)
+
+        model._embed_and_pack = embed_and_pack
+        try:
+            return executor(x, timestep, context, transformer_options, *args, minimax_payload=payload, **kwargs)
+        finally:
+            del model._embed_and_pack
+
+
+def _is_blank(image):
+    try:
+        from .h3 import is_blank_image
+    except ImportError:  # loaded outside the package (tests)
+        from h3 import is_blank_image
+    return is_blank_image(image)
+
+
+class MpiH3PruneRefs:
+    @classmethod
+    def INPUT_TYPES(cls):
+        optional = {f"ref_image_{i}": ("IMAGE", {"tooltip": "The picture wired into the same slot of the conditioning node."})
+                    for i in range(1, 10)}
+        optional.update({f"ref_video_{i}": ("IMAGE", {"tooltip": "The video wired into the same slot of the conditioning node."})
+                         for i in range(1, 4)})
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "positive": ("CONDITIONING", {"tooltip": "The H3 / P-H3 conditioning carrying the references (only read: which references, at what size)."}),
+                "enabled": ("BOOLEAN", {"default": True}),
+                "video_drop": ("FLOAT", {"default": VIDEO["drop"], "min": 0.0, "max": 0.95, "step": 0.05,
+                                         "tooltip": "Share of a reference video's tokens dropped."}),
+                "dense_first": ("BOOLEAN", {"default": False,
+                                            "tooltip": "Never prune picture 1 (P-H3 Edit: the picture being edited)."}),
+            },
+            "optional": optional,
+        }
+
+    RETURN_TYPES = ("MODEL",)
+    CATEGORY = "MpiNodes/Utils"
+    DESCRIPTION = (
+        "MiniMax H3 / P-H3 reference token pruning: drops the reference tokens a video codec would spend nothing on "
+        "(flat areas, content that does not move) before the transformer runs, so references cost fewer rows at "
+        "every step. Wire the same pictures and videos as the conditioning node, in the same slots. The masks are "
+        "worked out on the CPU while the model loads."
+    )
+    FUNCTION = "doit"
+
+    def doit(self, model, positive, enabled, video_drop=VIDEO["drop"], dense_first=False, **kwargs):
+        if not enabled:
+            return (model,)
+        blocks = next((c[1]["minimax_refs"] for c in positive if c[1].get("minimax_refs")), [])
+        visual = [{k: b.get(k, 1) for k in ("kind", "latent_t", "latent_h", "latent_w")}
+                  for b in blocks if b["kind"] in VISUAL]
+        if not visual:
+            _log("no picture or video references in the conditioning: model untouched")
+            return (model,)
+        images = [kwargs[f"ref_image_{i}"] for i in range(1, 10) if not _is_blank(kwargs.get(f"ref_image_{i}"))]
+        videos = [kwargs[f"ref_video_{i}"] for i in range(1, 4) if not _is_blank(kwargs.get(f"ref_video_{i}"))]
+        future = _pool().submit(block_keeps, visual, images, videos, video_drop, dense_first)
+        import comfy.patcher_extension
+        m = model.clone()
+        m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, KEY,
+                               PruneWrapper(future, [_shape(b) for b in visual]))
+        _log(f"{len(images)} picture(s), {len(videos)} video(s) for {len(visual)} reference block(s), "
+             f"video drop {video_drop}, dense first {dense_first}")
+        return (m,)

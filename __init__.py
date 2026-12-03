@@ -111,6 +111,7 @@ from .wan_masked import MpiWanMaskedVideo
 from .speech import MpiSpeechToText
 from .h3 import MpiH3DecodeAV, MpiH3EncodeAV, MpiH3ImageToVideo, MpiH3Length, MpiH3MaskedPrefix, MpiH3PinFirstFrame, MpiH3References
 from .h3_keyframes import MpiH3AddGuides, MpiH3LevelGuide
+from .h3_prune import MpiH3PruneRefs
 from .bernini import MpiBerniniConditioning, MpiBerniniLength
 from .flux3 import MpiFlux3References
 from .ph3 import MpiPH3ImageConditioning, MpiPH3Sigmas, MpiPH3UpsamplerImages
@@ -296,6 +297,7 @@ NODE_CLASS_MAPPINGS = {
     "MpiH3MaskedPrefix": MpiH3MaskedPrefix,
     "MpiH3PinFirstFrame": MpiH3PinFirstFrame,
     "MpiH3References": MpiH3References,
+    "MpiH3PruneRefs": MpiH3PruneRefs,
     "MpiBerniniConditioning": MpiBerniniConditioning,
     "MpiBerniniLength": MpiBerniniLength,
     "MpiFlux3References": MpiFlux3References,
@@ -453,6 +455,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MpiH3MaskedPrefix": "Mpi H3 Masked Prefix",
     "MpiH3PinFirstFrame": "Mpi H3 Pin First Frame",
     "MpiH3References": "Mpi H3 References",
+    "MpiH3PruneRefs": "Mpi H3 Prune References",
     "MpiBerniniConditioning": "Mpi Bernini Conditioning",
     "MpiBerniniLength": "Mpi Bernini Length",
     "MpiFlux3References": "Mpi FLUX 3 References",
