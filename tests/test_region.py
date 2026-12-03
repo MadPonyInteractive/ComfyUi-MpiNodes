@@ -55,10 +55,20 @@ def test_smoothing_does_not_lag_at_the_clip_ends():
 
 
 def test_missed_frames_slide_between_known_ones():
-    sq, _, rep = region_track(_two_hands(miss=(4, 5, 6)), [{"frame": 0, "x": 60, "y": 100}], min_area=50, smooth=1)
-    assert [rep["frames"][i]["how"] for i in (4, 5, 6)] == ["slide"] * 3
-    x5, _ = _centre(sq, 5)
-    assert abs(x5 - 84.5) <= 1, x5  # halfway between frame 3 (74.5) and frame 7 (94.5)
+    sq, _, rep = region_track(_two_hands(miss=(4, 5)), [{"frame": 0, "x": 60, "y": 100}], min_area=50, smooth=1)
+    assert [rep["frames"][i]["how"] for i in (4, 5)] == ["slide"] * 2 and rep["frames"][6]["how"] == "found"
+    x4, _ = _centre(sq, 4)
+    assert abs(x4 - 79.5) <= 1, x4  # a third of the way from frame 3 (74.5) to frame 6 (89.5)
+
+
+def test_three_missed_frames_lose_it_until_a_click():
+    """DaVinci's model (Fabio 2026-12-03): lost after 3 misses in a row; the detection coming back is not tracked."""
+    _, _, rep = region_track(_two_hands(miss=(4, 5, 6)), [{"frame": 0, "x": 60, "y": 100}], min_area=50, smooth=1)
+    assert rep["held"] == list(range(4, N))
+    _, _, rep = region_track(_two_hands(miss=(4, 5, 6)), [{"frame": 0, "x": 60, "y": 100}, {"frame": 9, "x": 105, "y": 100}],
+                             min_area=50, smooth=1)
+    assert [f["how"] for f in rep["frames"][4:9]] == ["slide"] * 5
+    assert rep["frames"][9]["how"] == "click" and [f["how"] for f in rep["frames"][10:]] == ["found"] * 2
 
 
 def test_trailing_miss_holds_and_is_reported():
@@ -82,9 +92,52 @@ def test_a_later_click_fixes_a_frame():
     assert abs(rep["frames"][11]["x"] - 120) <= 1
 
 
-def test_click_on_a_later_frame_tracks_backward_too():
+def test_tracking_runs_forward_from_the_click_only():
+    """Fabio 2026-12-03: nothing before the first click is tracked or redrawn."""
     _, _, rep = region_track(_two_hands(), [{"frame": 6, "x": 90, "y": 100}], min_area=50, smooth=1)
-    assert rep["frames"][0]["how"] == "found" and abs(rep["frames"][0]["x"] - 59.5) <= 1
+    assert [f["how"] for f in rep["frames"][:6]] == ["none"] * 6 and rep["held"] == []
+    assert rep["frames"][6]["how"] == "click" and all(f["how"] == "found" for f in rep["frames"][7:])
+
+
+EN = 30  # the exit clip: hand A (20x20) walks DOWN 10 px a frame from y=100 and leaves the frame from frame 11;
+         # hand B (30x30) stands 80 px right of where A leaves (Fabio's chalkboard clip, 2026-12-03)
+
+
+def _exit_clip(detect_a=True):
+    g = torch.Generator().manual_seed(3)
+    bg, a, b = torch.rand(H, W, generator=g), torch.rand(20, 20, generator=g), torch.rand(30, 30, generator=g)
+    masks, frames = torch.zeros(EN, H, W), torch.zeros(EN, H, W, 3)
+    for i in range(EN):
+        f = bg.clone()
+        r0 = 90 + 10 * i
+        if r0 < H:
+            r1 = min(r0 + 20, H)
+            f[r0:r1, 140:160] = a[:r1 - r0]
+            if detect_a:
+                masks[i, r0:r1, 140:160] = 1
+        f[150:180, 215:245] = b
+        masks[i, 150:180, 215:245] = 1
+        frames[i] = f[..., None].expand(H, W, 3)
+    return masks, frames
+
+
+def test_a_hand_that_leaves_the_frame_is_lost_not_swapped_for_the_other():
+    masks, frames = _exit_clip()
+    for imgs in (None, frames):
+        _, picked, rep = region_track(masks, [{"frame": 0, "x": 150, "y": 100}], min_area=50, smooth=1, images=imgs)
+        assert all(f["how"] == "found" for f in rep["frames"][1:11])
+        assert rep["held"] == list(range(11, EN)) and picked[11:].sum() == 0
+
+
+def test_pixel_follow_stops_at_the_frame_edge():
+    """SAM3 never sees A: the pixels carry it down to the border and stop there - the still background by the
+    border must not be followed, nor B re-found."""
+    masks, frames = _exit_clip(detect_a=False)
+    _, _, rep = region_track(masks, [{"frame": 0, "x": 150, "y": 100}], min_area=50, smooth=1, images=frames)
+    hows = [f["how"] for f in rep["frames"]]
+    assert "pixel" in hows[1:9] and "found" not in hows
+    k = hows.index("held")
+    assert k <= 11 and hows[k:] == ["held"] * (EN - k)
 
 
 def test_tiny_blob_is_ignored():

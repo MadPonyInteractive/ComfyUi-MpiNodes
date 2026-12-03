@@ -25,6 +25,7 @@ _GATE = 0.55       # pixel follow: a match under this = the thing is hidden or g
 _FAR_GATE = 0.75   # ...and a match beyond the near window must be this sure (a wide search finds look-alikes)
 _DEFAULT_SIDE_DIV = 6   # nothing detected and no side given: the square is 1/6 of the short side (a hand at mid shot)
 _DEFAULT_SIDE_MIN = 32
+_LOST = 3  # missed frames in a row that lose the thing (the app's regionSections.js LOST_FRAMES cuts sections there too)
 _LUMA = torch.tensor([0.299, 0.587, 0.114], dtype=torch.float64)
 
 
@@ -75,9 +76,18 @@ class _Follower:
         y0 = int(min(max(round(y) - s // 2, 0), self.h - s))
         return self.lum(i)[y0:y0 + s, x0:x0 + s]
 
+    def at_edge(self, x, y):
+        """Its patch would be pushed in by the frame's border: the thing is leaving the frame (or has left)."""
+        half = self.side / 2
+        return x < half or y < half or x > self.w - half or y > self.h - half
+
     def follow(self, j, pj, i, anchor):
         """The thing at frame j sat at pj; where is it on frame i? anchor = (frame, (x, y)) of the last click or
-        detection. Returns (x, y), or None (hidden, gone, or off the frame)."""
+        detection. Returns (x, y), or None (hidden, gone, or off the frame). A patch pushed in by the border is
+        the still background beside the thing, which matches every frame: a hand that left at the bottom-right
+        corner was "followed" there for 40 frames (Fabio's chalkboard clip, 2026-12-03), so the edge stops it."""
+        if self.at_edge(*pj):
+            return None
         prev, first = self.patch(j, *pj), self.patch(anchor[0], *anchor[1])
         img = self.lum(i)
         half = self.side // 2
@@ -132,30 +142,62 @@ def _parse_clicks(clicks, n, w, h):
     return out
 
 
-def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5, images=None, side=0):
+def _touches(c, h, w):
+    """The blob reaches the frame's border."""
+    rows, cols = c[4]
+    return rows.start == 0 or cols.start == 0 or rows.stop >= h or cols.stop >= w
+
+
+def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5, images=None, side=0, lost=_LOST):
     """masks: (N, H, W) per-frame detections (SAM3_Detect "<thing>:N", union). clicks: [{"frame", "x", "y"}] in
     pixels of the frame (JSON string or list); the first one picks the thing, later ones fix frames where it was
-    missed or the wrong one was taken. images: the clip (N, H, W, C) or None; with it, a frame with no detection
-    near follows the pixels from the frame before (how "pixel"). side > 0: the square's side, as given (the app
-    sends the Track pass's, so every section of one clip gets one size and a section with no detection still has
-    one); 0 = measured from the detections. Returns (square (N, H, W) float, picked (N, H, W) float, report dict).
-    report["frames"][i]["how"]: found | click | pixel | slide | held. report["held"] = frames to ask the user to
-    click."""
+    missed or the wrong one was taken, or restart tracking where it was lost. images: the clip (N, H, W, C) or None;
+    with it, a frame with no detection near follows the pixels from the frame before (how "pixel"). side > 0: the
+    square's side, as given (the app sends the Track pass's, so every section of one clip gets one size and a
+    section with no detection still has one); 0 = measured from the detections. Returns (square (N, H, W) float,
+    picked (N, H, W) float, report dict). report["frames"][i]["how"]: found | click | pixel | slide | held | none.
+    report["held"] = frames to ask the user to click.
+
+    DaVinci's rules (Fabio 2026-12-03): tracking runs FORWARD from the first click only (the frames before it are
+    "none": not tracked, never redrawn). The thing is LOST after `lost` missed frames in a row, or at once when it
+    leaves the frame, and once lost it stays lost - no detection or pixel re-finds it - until the user clicks it
+    again. A thing the detection did not just place whole (a blob at the frame's border, a click with no blob under
+    it, a frame followed by its pixels) never jumps to a detection farther than half its size: the hand that left
+    at the bottom took the other hand 85 px away on the next frame."""
     m = (masks if masks.dim() == 3 else masks.unsqueeze(0)).float().cpu().numpy() > 0.5
     n, h, w = m.shape
     keys = _parse_clicks(clicks, n, w, h)
     cands = [_blobs(m[i], min_area) for i in range(n)]
     look = _Follower(images, h, w, max_jump) if images is not None and images.shape[0] >= n else None
-    anchor = None  # (frame, (x, y)) of the last click or detection on the current pass: pixel follow's reference
+    anchor = None  # (frame, (x, y)) of the last click or detection: pixel follow's reference
+    # The thing's state between frames: its full size (the last blob that did not touch the border), tight (the
+    # last frame was not a whole detection: a jump to a detection stays within half its size), missed frames in a
+    # row, and gone (lost: only a click brings it back).
+    size = float(side) if side > 0 else float(max(_DEFAULT_SIDE_MIN, min(h, w) // _DEFAULT_SIDE_DIV))
+    tight, miss, gone = False, 0, False
 
     pos = [None] * n       # (cx, cy) per known frame
     pick = [None] * n      # blob id picked on that frame (None = click with no blob under it, or a miss)
     how = ["held"] * n
     sides = []
 
+    def place(c):
+        """A blob placed on its frame: it updates the thing's size and border state."""
+        nonlocal size, tight
+        tight = _touches(c, h, w)
+        if not tight:
+            size = float(c[3])
+
+    def out_of_frame(p):
+        """More than half of the thing is past the border (its centre within a quarter of its size of it), or
+        its pixel patch would be pushed in by the border."""
+        d = min(p[0], p[1], w - 1 - p[0], h - 1 - p[1])
+        return d < size / 4 or (look is not None and look.at_edge(*p))
+
     def at_click(i):
-        nonlocal anchor
+        nonlocal anchor, tight, miss, gone
         x, y = keys[i]
+        tight, miss, gone = True, 0, False  # no blob under the click: it stays tight (place() clears it on a blob)
         r, q = int(round(y)), int(round(x))
         hit = [c for c in cands[i] if c[4][0].start <= r < c[4][0].stop and c[4][1].start <= q < c[4][1].stop
                and c[5][r - c[4][0].start, q - c[4][1].start]]
@@ -166,42 +208,49 @@ def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5, images=Non
         if hit:
             pick[i], pos[i] = hit[0][0], (hit[0][1], hit[0][2])
             sides.append(hit[0][3])
+            place(hit[0])
         else:
             pos[i] = (x, y)
         how[i] = "click"
         anchor = (i, pos[i])
 
-    def step(i, last, j):
-        """Frame i, coming from frame j (the one before it on this pass)."""
-        nonlocal anchor
+    def step(i, last):
+        """Frame i, coming from frame i - 1."""
+        nonlocal anchor, tight, miss, gone
         if i in keys:
             at_click(i)
             return pos[i]
+        if gone:
+            return last
         if cands[i]:
             near = min(cands[i], key=lambda c: (c[1] - last[0]) ** 2 + (c[2] - last[1]) ** 2)
-            if np.hypot(near[1] - last[0], near[2] - last[1]) <= max_jump:
+            d = np.hypot(near[1] - last[0], near[2] - last[1])
+            if d <= max_jump and not (tight and d > size / 2):
                 pick[i], pos[i], how[i] = near[0], (near[1], near[2]), "found"
                 sides.append(near[3])
-                anchor = (i, pos[i])
+                place(near)
+                anchor, miss = (i, pos[i]), 0
                 return pos[i]
-        # Nothing detected near: follow the pixels from frame j, only while j itself was placed (a click, a
-        # detection or a followed frame) - once it is lost, it stays lost until a detection or a click.
-        if look is not None and pos[j] is not None and anchor is not None:
-            p = look.follow(j, pos[j], i, anchor)
+        # Nothing detected near: follow the pixels from the frame before, only while that one was placed (a click,
+        # a detection or a followed frame).
+        if look is not None and pos[i - 1] is not None and anchor is not None:
+            p = look.follow(i - 1, pos[i - 1], i, anchor)
             if p is not None:
-                pos[i], how[i] = p, "pixel"
+                pos[i], how[i], miss, tight = p, "pixel", 0, True
                 return pos[i]
-        return last  # a miss: keep looking near the last known place
+        # A miss. Lost after `lost` in a row, or at once when the thing was leaving the frame.
+        miss += 1
+        if miss >= lost or (pos[i - 1] is not None and out_of_frame(pos[i - 1])):
+            gone = True
+        return last  # keep looking near the last known place
 
     first = min(keys)
     at_click(first)
     last = pos[first]
     for i in range(first + 1, n):
-        last = step(i, last, i - 1)
-    anchor = (first, pos[first])
-    last = pos[first]
-    for i in range(first - 1, -1, -1):
-        last = step(i, last, i + 1)
+        last = step(i, last)
+    for i in range(first):
+        how[i] = "none"  # before the first click: not tracked (Fabio 2026-12-03, tracking runs from the click on)
 
     # Nothing detected anywhere (a face word on a hand, a thing SAM3 cannot name): the clicks still hold, the
     # pixels carry them on, and the square takes a default side; report["seen"] = False tells the app to say so.
