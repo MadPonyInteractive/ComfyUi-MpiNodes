@@ -265,11 +265,14 @@ def tiny_previewers(model):
     LTXVideo's tiled fusion sampler runs its own loop and never reaches OUTER_SAMPLE, so the
     wrapper above never fires there (MPI-1737); `tiled_fusion_preview` feeds these instead. Its
     x0 is the bare video latent, guides already cut, so no keyframes and no unpacking.
+
+    Read the PATCHER's own store (`model.wrappers`, where `add_wrapper_with_key` put it), never
+    `model_options["transformer_options"]["wrappers"]`: core merges the patcher's wrappers into
+    that dict only once a guider starts sampling, which this loop never does. Reading it found
+    nothing on a real run, so only core's still colour frame showed (Pod, 2026-12-03).
     """
     pushes = []
-    for wrapper in comfy.patcher_extension.get_wrappers_with_key(
-            comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, _WRAPPER_KEY,
-            model.model_options, is_model_options=True):
+    for wrapper in model.get_wrappers(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, _WRAPPER_KEY):
         if not isinstance(wrapper, _PreviewWrapper):
             continue
         previewer = _TinyVaePreviewer(wrapper.vae, wrapper.rate, None, 0, wrapper.skip_leading)

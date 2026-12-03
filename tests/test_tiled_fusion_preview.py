@@ -34,6 +34,8 @@ import comfy.model_management  # noqa: E402
 import comfy.latent_formats  # noqa: E402
 import comfy.sampler_helpers  # noqa: E402
 import comfy.samplers  # noqa: E402
+import comfy.model_patcher  # noqa: E402
+import comfy.patcher_extension  # noqa: E402
 
 
 def _package(name, path):
@@ -80,8 +82,20 @@ class _Diffusion:
 
 class _Model:
     model = _Diffusion()
-    model_options = {}
     load_device = torch.device("cpu")
+
+    def __init__(self):
+        self.model_options = {}
+        self.wrappers = comfy.patcher_extension.WrappersMP.init_wrappers()
+
+    def clone(self):
+        n = _Model()
+        n.wrappers = {k: {kk: list(vv) for kk, vv in v.items()} for k, v in self.wrappers.items()}
+        return n
+
+    # ComfyUI's own store, not a copy of it.
+    add_wrapper_with_key = comfy.model_patcher.ModelPatcher.add_wrapper_with_key
+    get_wrappers = comfy.model_patcher.ModelPatcher.get_wrappers
 
     def pre_run(self):
         pass
@@ -217,10 +231,11 @@ if TAELTX:
 
     vae = preview._load_tiny_vae(TAELTX)
     vae.first_stage_model.to("cpu")
-    model = _Model()
-    model.model_options = {"transformer_options": {"wrappers": {
-        comfy.patcher_extension.WrappersMP.OUTER_SAMPLE: {
-            "mpi_video_sampling_preview": [preview._PreviewWrapper(vae, 16, 0)]}}}}
+    # Through the real node, so the wrapper sits where ComfyUI's ModelPatcher keeps it
+    # (`wrappers`), not hand-placed in model_options: a hand-placed one passed here while a real
+    # run found nothing (MPI-1737, 2026-12-03).
+    model = preview.MpiVideoSamplingPreview().doit(_Model(), vae, 16, 0)[0]
+    assert not model.model_options, "the node must not need model_options to be found"
 
     class _Fresh(ltxv.LTXVTiledFusionSampler):
         pass
