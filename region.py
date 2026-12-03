@@ -19,20 +19,21 @@ _SIDE_PERCENTILE = 90  # the square fits the thing at its large size, not one od
 
 
 def _blobs(m, min_area):
-    """Label one (H, W) bool frame. Returns (labels, [(id, cx, cy, side)]) for blobs of at least min_area px."""
+    """Label one (H, W) bool frame ONCE. Returns [(id, cx, cy, side, box, own)] for blobs of at least min_area px:
+    box = the blob's (row, col) slices, own = its pixels inside the box. Each blob is measured inside its own box:
+    scipy's whole-frame sum + centre of mass took 98% of a 2432x1408 clip's 46 s, run again on every click (MPI-557)."""
     lab, k = scipy.ndimage.label(m)
-    if k == 0:
-        return lab, []
-    ids = np.arange(1, k + 1)
-    area = scipy.ndimage.sum(np.ones_like(lab), lab, ids)
-    cy_cx = scipy.ndimage.center_of_mass(np.ones_like(lab), lab, ids)
     out = []
-    for j, sl in zip(ids, scipy.ndimage.find_objects(lab)):
-        if area[j - 1] < min_area:
+    for j, sl in enumerate(scipy.ndimage.find_objects(lab), 1):
+        if sl is None:
+            continue
+        own = lab[sl] == j
+        ys, xs = np.nonzero(own)
+        if len(ys) < min_area:
             continue
         side = max(sl[0].stop - sl[0].start, sl[1].stop - sl[1].start)
-        out.append((int(j), float(cy_cx[j - 1][1]), float(cy_cx[j - 1][0]), int(side)))
-    return lab, out
+        out.append((j, float(xs.mean()) + sl[1].start, float(ys.mean()) + sl[0].start, int(side), sl, own))
+    return out
 
 
 def _parse_clicks(clicks, n, w, h):
@@ -57,7 +58,7 @@ def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5):
     m = (masks if masks.dim() == 3 else masks.unsqueeze(0)).float().cpu().numpy() > 0.5
     n, h, w = m.shape
     keys = _parse_clicks(clicks, n, w, h)
-    cands = [_blobs(m[i], min_area)[1] for i in range(n)]
+    cands = [_blobs(m[i], min_area) for i in range(n)]
 
     pos = [None] * n       # (cx, cy) per known frame
     pick = [None] * n      # blob id picked on that frame (None = click with no blob under it, or a miss)
@@ -66,9 +67,9 @@ def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5):
 
     def at_click(i):
         x, y = keys[i]
-        lab = _blobs(m[i], min_area)[0]
-        j = int(lab[int(round(y)), int(round(x))])
-        hit = [c for c in cands[i] if c[0] == j]
+        r, q = int(round(y)), int(round(x))
+        hit = [c for c in cands[i] if c[4][0].start <= r < c[4][0].stop and c[4][1].start <= q < c[4][1].stop
+               and c[5][r - c[4][0].start, q - c[4][1].start]]
         if not hit and cands[i]:  # a click just beside the thing: the nearest blob within reach
             near = min(cands[i], key=lambda c: (c[1] - x) ** 2 + (c[2] - y) ** 2)
             if np.hypot(near[1] - x, near[2] - y) <= max_jump / 2:
@@ -130,7 +131,8 @@ def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5):
         y0 = int(min(max(round(sm[i, 1] - side / 2), 0), h - side))
         square[i, y0:y0 + side, x0:x0 + side] = 1
         if pick[i] is not None:
-            picked[i] = torch.from_numpy(_blobs(m[i], min_area)[0] == pick[i]).float()
+            (sl, own), = [(c[4], c[5]) for c in cands[i] if c[0] == pick[i]]
+            picked[i][sl] = torch.from_numpy(own).float()
     report = {
         "side": side,
         "held": [i for i in range(n) if how[i] == "held"],

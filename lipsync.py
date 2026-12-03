@@ -24,7 +24,22 @@ def _box(m):
 
 def _blobs(m, min_share=None):
     """m with only its largest blob (min_share None), or every blob at least min_share of the largest one's size.
-    Blobs are found at a quarter of the size, grown by one cell, so pieces a few px apart stay one blob."""
+    Labelled only around the mask, on the frame's own 4 px grid, so the blobs are the ones a whole-frame pass finds:
+    the whole 2432x1408 frame, three times a frame, took ~45 s of a 192-frame Video Detailer crop (MPI-557)."""
+    if not bool(m.any()):
+        return m
+    h, w = m.shape
+    ys, xs = torch.nonzero(m.any(1)).flatten(), torch.nonzero(m.any(0)).flatten()
+    y0, x0 = max(0, (int(ys[0]) // 4 - 2) * 4), max(0, (int(xs[0]) // 4 - 2) * 4)
+    y1, x1 = min(h, (int(ys[-1]) // 4 + 3) * 4), min(w, (int(xs[-1]) // 4 + 3) * 4)
+    out = torch.zeros_like(m)
+    out[y0:y1, x0:x1] = _blobs_in(m[y0:y1, x0:x1], min_share)
+    return out
+
+
+def _blobs_in(m, min_share):
+    """_blobs on the whole of m. Blobs are found at a quarter of the size, grown by one cell, so pieces a few px
+    apart stay one blob."""
     h, w = m.shape
     low = F.max_pool2d(m[None, None].float(), 4, 4, ceil_mode=True)
     low = F.max_pool2d(low, 3, 1, 1)[0, 0]
@@ -114,9 +129,10 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
         lips = mouth[i] & inbox
         return _blobs(lips, _LIPS_MIN_SHARE) if int(lips.sum()) >= _MIN_PX else lips
 
+    lips_of = {i: lips_at(i) for i in idx}  # once a frame: the cut and the crop both need it
     cuts = []
     for i in idx:
-        lb, (_, y0, _, y1) = _box(lips_at(i)), fb[i]
+        lb, (_, y0, _, y1) = _box(lips_of[i]), fb[i]
         cuts.append(lb[1] - top_cut * (lb[1] - y0) if lb else (y0 + y1) / 2)
     cut_sm = _smooth(np.interp(range(n), idx, cuts)[:, None])[:, 0]
     fw, fh = sm[:, 2] - sm[:, 0], sm[:, 3] - sm[:, 1]
@@ -139,27 +155,26 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
         m = torch.zeros(s, s)
         lc = torch.zeros(s, s)
         if fb[i] is not None:
-            lips = lips_at(i)
+            lips = lips_of[i]
             cut = int(cut_sm[i])
             fm = face[i].clone()
             fm[:cut] = False
             if _box(lips):
                 fm |= lips
-            m = fm[y:y + s, x:x + s].float()
+            # Grown at the square's own side s, then scaled: the paste scales the mask back to s anyway, and growing
+            # it at `size` (g passes over 768x768) was 1.4 s a frame, ~4 of a 192-frame run's 5 minutes (MPI-557).
+            m = _dilate(fm[y:y + s, x:x + s].float(), growf[i])
+            if hard_cut:
+                m[:max(0, int(round(cut - y - growf[i] / 2)))] = 0
             lc = lips[y:y + s, x:x + s].float()
-            cut_c = cut - y  # the cut in crop rows
-        k = size / s
+            if bool(lc.any()):
+                lc = _dilate(lc, max(1, round(_LIPS_FREE_GROW * s / 512)))
         m = F.interpolate(m[None, None], size=(size, size), mode="nearest")[0, 0]
         lipc.append(F.interpolate(lc[None, None], size=(size, size), mode="nearest")[0, 0])
-        if fb[i] is not None:
-            g = max(1, round(growf[i] * k))
-            m = _dilate(m, g)
-            if hard_cut:
-                m[:max(0, int(round((cut_c - growf[i] / 2) * k)))] = 0
         masks.append((m > 0.5).float())
     info = {"src_w": w, "src_h": h, "size": size, "frames": n,
             "origins": np.stack([ox, oy], 1).tolist(), "sides": sides.tolist()}
-    lips_free = 1.0 - (_dilate(torch.stack(lipc), max(1, round(_LIPS_FREE_GROW * size / 512))) > 0.5).float()
+    lips_free = 1.0 - (torch.stack(lipc) > 0.5).float()
     return torch.stack(crops).clamp_(0.0, 1.0), torch.stack(masks), info, lips_free
 
 
@@ -197,7 +212,68 @@ def _blur_rgb(img, sigma):
     return torch.stack([_blur(img[..., c], sigma) for c in range(img.shape[-1])], -1)
 
 
-def track_paste(images, generated, mask, info, color_match=True, keep_light=False):
+_LUMA = torch.tensor([0.299, 0.587, 0.114])
+_LOCK_SCALES = torch.linspace(0.95, 1.05, 11).tolist()
+_LOCK_MAX_SHIFT = 3.0  # px; a render further off than this is not the same face drifting, leave it
+_LOCK_MIN_CC = 0.6  # the rain clip's frames all matched at 0.88-0.98
+
+
+def _warp(img, scale, shift, centre):
+    """(s, s[, C]) zoomed by `scale` about `centre`, then moved by `shift` (dy, dx): out(p) = img((p - shift - c) / scale + c)."""
+    s = img.shape[0]
+    t = torch.arange(s, dtype=torch.float32)
+    yy, xx = torch.meshgrid(t, t, indexing="ij")
+    sy = (yy - shift[0] - centre[0]) / scale + centre[0]
+    sx = (xx - shift[1] - centre[1]) / scale + centre[1]
+    grid = torch.stack([(2 * sx + 1) / s - 1, (2 * sy + 1) / s - 1], -1)[None]
+    x = img.movedim(-1, 0)[None] if img.dim() == 3 else img[None, None]
+    y = F.grid_sample(x, grid, mode="bicubic", padding_mode="border", align_corners=False)
+    return y[0].movedim(0, -1) if img.dim() == 3 else y[0, 0]
+
+
+def _shift_of(a, b):
+    """(dy, dx) that moves b onto a (a(p) ~ b(p - d)): the cross-correlation peak, sub-pixel by a parabola."""
+    r = torch.fft.irfft2(torch.fft.rfft2(a) * torch.conj(torch.fft.rfft2(b)), s=a.shape)
+    h, w = r.shape
+    py, px = divmod(int(r.argmax()), w)
+
+    def sub(lo, mid, hi):
+        den = float(lo - 2 * mid + hi)
+        return 0.0 if abs(den) < 1e-12 else 0.5 * float(lo - hi) / den
+
+    dy = py + sub(r[(py - 1) % h, px], r[py, px], r[(py + 1) % h, px])
+    dx = px + sub(r[py, (px - 1) % w], r[py, px], r[py, (px + 1) % w])
+    return (dy - h if dy > h / 2 else dy), (dx - w if dx > w / 2 else dx)
+
+
+def _lock(source, render, mask):
+    """The zoom + shift that puts the render's face back on the source's, inside the mask, or None when unsure.
+    Restore redraws the face ~1 crop px off, in a fresh direction every frame: the pasted head shook at 1.9x the
+    source's own jerk (Video Detailer, MPI-557 rain clip). Band-passed luma (detail, not light), windowed by the
+    mask's core, cross-correlated over a 0.95-1.05 zoom search."""
+    core = 1.0 - _dilate(1.0 - mask.float(), 6)
+    if float(core.sum()) < 400:
+        return None
+    win = _blur(core, 3.0)
+    band = lambda img: _blur(img @ _LUMA, 1.0) - _blur(img @ _LUMA, 6.0)
+    a, b = band(source) * win, band(render)
+    ys, xs = torch.nonzero(core.any(1)).flatten(), torch.nonzero(core.any(0)).flatten()
+    c = ((float(ys[0]) + float(ys[-1])) / 2, (float(xs[0]) + float(xs[-1])) / 2)
+    best = None
+    for sc in _LOCK_SCALES:
+        bz = _warp(b, sc, (0.0, 0.0), c)
+        d = _shift_of(a, bz * win)
+        moved = _warp(bz, 1.0, d, c) * win
+        cc = float(torch.corrcoef(torch.stack([a.flatten(), moved.flatten()]))[0, 1])
+        if best is None or cc > best[0]:
+            best = (cc, sc, d)
+    cc, sc, d = best
+    if cc < _LOCK_MIN_CC or (d[0] ** 2 + d[1] ** 2) ** 0.5 > _LOCK_MAX_SHIFT:
+        return None
+    return sc, d, c
+
+
+def track_paste(images, generated, mask, info, color_match=True, keep_light=False, lock=False, feather_div=80):
     """Paste each generated crop back at its frame's square, only inside the mask (edge feathered by side/80).
 
     color_match: a video model hands the lower face back ~5 L darker than the source. ONE LAB mean/std transfer
@@ -209,6 +285,10 @@ def track_paste(images, generated, mask, info, color_match=True, keep_light=Fals
     render's detail: blur(source) + (render - blur(render)), blur sigma = side/32. One grade cannot follow a face
     walking from white light into blue, nor keep a coloured rim on one side of it (Video Detailer, MPI-557).
     Wins over color_match.
+    lock: before that, each frame's render is zoomed and moved so its face sits on the source's (_lock).
+    feather_div: the mask's edge is blurred by side/feather_div (80 = a 2-3 px edge, Lip Sync's). The Video Detailer
+    uses ~24, about half the mask's grow, so the edge fades across the grown band instead of cutting through rain
+    and hair the render redrew differently.
     Frame counts may differ (a video model rounds its length): the shortest wins."""
     src = images[..., :3].float().cpu()
     gen = generated[..., :3].float().cpu()
@@ -247,10 +327,14 @@ def track_paste(images, generated, mask, info, color_match=True, keep_light=Fals
         if grade is not None:
             mg, k, ms = grade
             gi = lab_to_rgb((rgb_to_lab(gi) - mg) * k + ms)
+        if lock:
+            fit = _lock(out[i, y:y + s, x:x + s], gi, mbs[i])
+            if fit is not None:
+                gi = _warp(gi, *fit).clamp(0, 1)
         if keep_light:
             sigma = max(1.0, s / 32)
             gi = (_blur_rgb(out[i, y:y + s, x:x + s], sigma) + gi - _blur_rgb(gi, sigma)).clamp(0, 1)
-        m = _blur(mbs[i].float(), max(2.0, s / 80))[..., None]
+        m = _blur(mbs[i].float(), max(2.0, s / feather_div))[..., None]
         out[i, y:y + s, x:x + s] = gi * m + out[i, y:y + s, x:x + s] * (1 - m)
     return out.clamp_(0.0, 1.0)
 
@@ -301,6 +385,8 @@ class MpiFaceTrackPaste:
             },
             "optional": {
                 "keep_light": ("BOOLEAN", {"default": False, "tooltip": "Keep the source's light and colour on every frame and take only the re-render's detail (frequency separation, blur = side/32). For a face moving through changing or coloured light. Overrides color_match."}),
+                "lock": ("BOOLEAN", {"default": False, "tooltip": "Per frame, zoom and move the re-render so its face sits exactly on the source's before pasting (cross-correlation of the detail inside the mask, zoom 0.95-1.05, up to 3 px; an unsure frame is left as it is). Stops a redrawn head shaking where the source's is steady."}),
+                "feather_div": ("INT", {"default": 80, "min": 8, "max": 200, "step": 1, "tooltip": "The mask's edge is blurred by square side / this. 80 = a 2-3 px edge; ~24 fades it across the mask's grown band."}),
             },
         }
 
@@ -311,12 +397,13 @@ class MpiFaceTrackPaste:
         "Paste re-rendered face crops back into the full video at the squares MpiFaceTrackCrop cut, only inside "
         "its mask with a feathered edge, after one LAB colour match measured on the first masked frames. "
         "keep_light instead keeps the source's light on every frame and takes only the re-render's detail. "
+        "lock puts each frame's redrawn face back on the source's; feather_div sets the edge's width. "
         "Mismatched frame counts keep the shortest."
     )
     FUNCTION = "doit"
 
-    def doit(self, images, generated, mask, crop_info, color_match=True, keep_light=False):
-        return (track_paste(images, generated, mask, crop_info, color_match, keep_light),)
+    def doit(self, images, generated, mask, crop_info, color_match=True, keep_light=False, lock=False, feather_div=80):
+        return (track_paste(images, generated, mask, crop_info, color_match, keep_light, lock, feather_div),)
 
 
 def gated_level_db(waveform, rate):

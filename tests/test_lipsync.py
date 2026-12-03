@@ -165,6 +165,45 @@ def test_keep_light_keeps_the_sources_light_and_the_renders_detail():
     assert abs(float(graded[:, a:b, a:b, 2].mean(1)[:, :8].mean() - graded[:, a:b, a:b, 2].mean(1)[:, -8:].mean())) < 0.02
 
 
+def _textured(s, seed=1):
+    torch.manual_seed(seed)
+    t = torch.nn.functional.interpolate(torch.rand(1, 3, s // 4, s // 4), size=(s, s), mode="bicubic", align_corners=False)
+    return t[0].movedim(0, -1).clamp(0, 1)
+
+
+def test_lock_puts_a_drifted_render_back_on_the_source():
+    # The render is the source's face moved 1.5 px right, 1 px up and zoomed 2%: the lock finds that and undoes it.
+    from lipsync import _lock, _warp
+    s = 160
+    src = _textured(s)
+    mask = torch.zeros(s, s, dtype=torch.bool)
+    mask[30:130, 35:125] = True
+    c = (79.5, 79.5)
+    ren = _warp(src, 1.02, (-1.0, 1.5), c)
+    sc, d, cc = _lock(src, ren, mask)
+    back = _warp(ren, sc, d, cc)
+    inner = slice(45, 115)
+    assert (back[inner, inner] - src[inner, inner]).abs().mean() < 0.25 * (ren[inner, inner] - src[inner, inner]).abs().mean()
+    assert abs(sc - 1 / 1.02) < 0.011
+
+
+def test_lock_leaves_a_different_face_alone():
+    from lipsync import _lock
+    s = 160
+    mask = torch.zeros(s, s, dtype=torch.bool)
+    mask[30:130, 35:125] = True
+    assert _lock(_textured(s, 1), _textured(s, 2), mask) is None
+
+
+def test_paste_lock_and_feather_are_off_by_default():
+    img, face, lips = _clip()
+    crop, mask, info, _lf = track_crop(img, face, lips, size=128, zoom=False)
+    gen = (crop * 0.9).clamp(0, 1)
+    assert torch.equal(track_paste(img, gen, mask, info), track_paste(img, gen, mask, info, lock=False, feather_div=80))
+    wide = track_paste(img, gen, mask, info, color_match=False, feather_div=16)
+    assert not torch.equal(wide, track_paste(img, gen, mask, info, color_match=False))
+
+
 def test_paste_keeps_the_shortest_count():
     img, face, lips = _clip()
     crop, mask, info, _lf = track_crop(img, face, lips, size=128, zoom=False)
