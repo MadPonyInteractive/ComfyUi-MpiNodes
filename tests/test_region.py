@@ -213,6 +213,21 @@ def test_pixel_follow_carries_on_where_detection_stops():
         assert abs(rep["frames"][i]["x"] - (59.5 + 5 * i)) <= 2, (i, rep["frames"][i]["x"])
 
 
+def test_a_detected_thing_is_lost_when_the_pixels_go_unconfirmed_too_long():
+    """Fabio's chalkboard clip: the hand went behind a jacket and the pixels followed the jacket's edge 70 frames.
+    A thing the detection saw may be followed by its pixels alone for `bridge` frames, then it is lost."""
+    _, _, rep = region_track(_seen_until(4), [{"frame": 0, "x": 60, "y": 100}], min_area=50, smooth=1,
+                             images=_textured_clip(), bridge=4)
+    assert [f["how"] for f in rep["frames"][4:8]] == ["pixel"] * 4 and rep["held"] == list(range(8, N))
+
+
+def test_a_thing_never_detected_is_followed_past_the_bridge():
+    """The anime hand: a click with no blob under it carries on by its pixels as long as they hold."""
+    _, _, rep = region_track(torch.zeros(N, H, W), [{"frame": 0, "x": 60, "y": 100}], smooth=1,
+                             images=_textured_clip(), bridge=2)
+    assert all(f["how"] == "pixel" for f in rep["frames"][1:])
+
+
 def test_pixel_follow_from_a_click_with_no_detection():
     """DaVinci's way: the thing is never detected after the click; the click alone carries it on."""
     m = _seen_until(3)
