@@ -42,6 +42,8 @@ import comfy.utils  # type: ignore
 import folder_paths  # type: ignore
 import server  # type: ignore
 
+from .tiled_fusion_preview import install as _install_tiled_fusion_preview
+
 _PREVIEW_MAX = 512
 _PREVIEW_MIN = 256
 
@@ -254,6 +256,40 @@ class _PreviewWrapper:
                         combined, disable_pbar, seed, latent_shapes=latent_shapes)
 
 
+_WRAPPER_KEY = "mpi_video_sampling_preview"
+
+
+def tiny_previewers(model):
+    """One `push(x0)` per MpiVideoSamplingPreview on `model`, for a sampler with no outer_sample.
+
+    LTXVideo's tiled fusion sampler runs its own loop and never reaches OUTER_SAMPLE, so the
+    wrapper above never fires there (MPI-1737); `tiled_fusion_preview` feeds these instead. Its
+    x0 is the bare video latent, guides already cut, so no keyframes and no unpacking.
+    """
+    pushes = []
+    for wrapper in comfy.patcher_extension.get_wrappers_with_key(
+            comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, _WRAPPER_KEY,
+            model.model_options, is_model_options=True):
+        if not isinstance(wrapper, _PreviewWrapper):
+            continue
+        previewer = _TinyVaePreviewer(wrapper.vae, wrapper.rate, None, 0, wrapper.skip_leading)
+        try:
+            wrapper.vae.first_stage_model.to(mm.get_torch_device())
+        except Exception:
+            pass
+
+        def push(x0, previewer=previewer):
+            if getattr(previewer, "_failed", False):
+                return
+            try:
+                previewer.push(x0)
+            except Exception as exc:
+                previewer._failed = True
+                print(f"[MpiVideoSamplingPreview] preview disabled after: {exc}")
+        pushes.append(push)
+    return pushes
+
+
 class MpiVideoSamplingPreview:
     @classmethod
     def INPUT_TYPES(cls):
@@ -299,10 +335,13 @@ class MpiVideoSamplingPreview:
     FUNCTION = "doit"
 
     def doit(self, model, vae, preview_rate, skip_leading=0):
+        # LTXVTiledFusionSampler never runs OUTER_SAMPLE: make sure its loop previews too
+        # (MPI-1737). Here as well as at load, because LTXVideo may load after this pack.
+        _install_tiled_fusion_preview()
         patched = model.clone()
         patched.add_wrapper_with_key(
             comfy.patcher_extension.WrappersMP.OUTER_SAMPLE,
-            "mpi_video_sampling_preview",
+            _WRAPPER_KEY,
             _PreviewWrapper(vae, preview_rate, skip_leading),
         )
         return (patched,)
@@ -399,3 +438,7 @@ class MpiTinyVaeLoader:
 
     def doit(self, vae_name):
         return (_load_tiny_vae(folder_paths.get_full_path_or_raise("vae", vae_name)),)
+
+
+# LTXVTiledFusionSampler previews (MPI-1737): now if LTXVideo loaded first, else from doit().
+_install_tiled_fusion_preview()
