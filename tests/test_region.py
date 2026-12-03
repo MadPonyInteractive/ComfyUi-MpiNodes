@@ -94,13 +94,25 @@ def test_tiny_blob_is_ignored():
     assert rep["frames"][5]["how"] == "slide" and picked[5].sum() == 0
 
 
-def test_nothing_at_the_click_raises():
-    try:
-        region_track(torch.zeros(N, H, W), [{"frame": 0, "x": 60, "y": 100}])
-    except ValueError as e:
-        assert "nothing detected" in str(e)
-    else:
-        raise AssertionError("no raise")
+def test_nothing_detected_anywhere_still_tracks_with_a_default_side():
+    """A face word on a hand: SAM3 sees nothing. The click holds, the square takes 1/6 of the short side, and the
+    report says nothing was seen (the app tells the user); no raise (Fabio 2026-12-03)."""
+    sq, _, rep = region_track(torch.zeros(N, H, W), [{"frame": 0, "x": 60, "y": 100}], smooth=1)
+    assert rep["seen"] is False and rep["side"] == H // 6 and int(sq[0].sum().sqrt()) == H // 6
+    assert rep["frames"][0]["how"] == "click" and rep["held"] == list(range(1, N))
+
+
+def test_nothing_detected_anywhere_follows_the_pixels_from_the_click():
+    _, _, rep = region_track(torch.zeros(N, H, W), [{"frame": 0, "x": 60, "y": 100}], smooth=1,
+                             images=_textured_clip())
+    assert rep["seen"] is False and rep["held"] == []
+    assert all(f["how"] == "pixel" for f in rep["frames"][1:])
+    assert abs(rep["frames"][N - 1]["x"] - (59.5 + 5 * (N - 1))) <= 2
+
+
+def test_a_detection_marks_the_report_seen():
+    _, _, rep = region_track(_two_hands(), [{"frame": 0, "x": 60, "y": 100}], min_area=50)
+    assert rep["seen"] is True
 
 
 def test_no_click_raises():

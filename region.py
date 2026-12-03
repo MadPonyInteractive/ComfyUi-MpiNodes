@@ -23,6 +23,8 @@ import torch.nn.functional as F  # type: ignore
 _SIDE_PERCENTILE = 90  # the square fits the thing at its large size, not one odd frame
 _GATE = 0.55       # pixel follow: a match under this = the thing is hidden or gone, stop
 _FAR_GATE = 0.75   # ...and a match beyond the near window must be this sure (a wide search finds look-alikes)
+_DEFAULT_SIDE_DIV = 6   # nothing detected and no side given: the square is 1/6 of the short side (a hand at mid shot)
+_DEFAULT_SIDE_MIN = 32
 _LUMA = torch.tensor([0.299, 0.587, 0.114], dtype=torch.float64)
 
 
@@ -201,8 +203,11 @@ def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5, images=Non
     for i in range(first - 1, -1, -1):
         last = step(i, last, i + 1)
 
-    if not sides and not side > 0:
-        raise ValueError("MpiRegionTrack: nothing detected at the click - click on the thing itself, or check the words")
+    # Nothing detected anywhere (a face word on a hand, a thing SAM3 cannot name): the clicks still hold, the
+    # pixels carry them on, and the square takes a default side; report["seen"] = False tells the app to say so.
+    seen = bool(sides)
+    if not seen and not side > 0:
+        side = max(_DEFAULT_SIDE_MIN, min(h, w) // _DEFAULT_SIDE_DIV)
     known = [i for i in range(n) if pos[i] is not None]
     cent = np.zeros((n, 2))
     for i in range(n):
@@ -234,6 +239,7 @@ def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5, images=Non
             picked[i][sl] = torch.from_numpy(own).float()
     report = {
         "side": side,
+        "seen": seen,
         "held": [i for i in range(n) if how[i] == "held"],
         "frames": [{"f": i, "x": round(float(sm[i, 0]), 1), "y": round(float(sm[i, 1]), 1), "how": how[i]} for i in range(n)],
     }
