@@ -114,6 +114,7 @@ from .h3_keyframes import MpiH3AddGuides, MpiH3LevelGuide
 from .h3_prune import MpiH3PruneRefs
 from .bernini import MpiBerniniConditioning, MpiBerniniLength
 from .flux3 import MpiFlux3References
+from .flux3_prune import MpiFlux3PruneRefs
 from .ph3 import MpiPH3ImageConditioning, MpiPH3Sigmas, MpiPH3UpsamplerImages
 from .vram import MpiClearVram, MpiClearVramEnd
 from .sampler import MpiStepWindowedSampler, MpiWindowedSampler
@@ -301,6 +302,7 @@ NODE_CLASS_MAPPINGS = {
     "MpiBerniniConditioning": MpiBerniniConditioning,
     "MpiBerniniLength": MpiBerniniLength,
     "MpiFlux3References": MpiFlux3References,
+    "MpiFlux3PruneRefs": MpiFlux3PruneRefs,
     "MpiPH3ImageConditioning": MpiPH3ImageConditioning,
     "MpiPH3UpsamplerImages": MpiPH3UpsamplerImages,
     "MpiPH3Sigmas": MpiPH3Sigmas,
@@ -459,6 +461,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MpiBerniniConditioning": "Mpi Bernini Conditioning",
     "MpiBerniniLength": "Mpi Bernini Length",
     "MpiFlux3References": "Mpi FLUX 3 References",
+    "MpiFlux3PruneRefs": "Mpi FLUX 3 Prune References",
     "MpiPH3ImageConditioning": "Mpi P-H3 Image Conditioning",
     "MpiPH3UpsamplerImages": "Mpi P-H3 Upsampler Images",
     "MpiPH3Sigmas": "Mpi P-H3 Sigmas (denoise)",
