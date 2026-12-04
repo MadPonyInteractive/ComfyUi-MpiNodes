@@ -64,11 +64,25 @@ class PruneWrapper:
     """DIFFUSION_MODEL wrapper. `keeps` is a Future of reference_keeps' list (or the list); `expect` the (h, w) of
     each reference latent it was computed for."""
 
-    def __init__(self, keeps, expect):
+    def __init__(self, keeps, expect, min_tokens=0):
         self._keeps = keeps
         self.expect = [tuple(int(v) for v in s) for s in expect]
+        self.min_tokens = int(min_tokens)
         self._keep = None
         self._dev = {}
+        self._skip = None
+
+    def skip(self, image_rows, text_rows):
+        """True when pruning would take the joint sequence [image, references, text] from at or over `min_tokens` to
+        under it: BlockSparseAttention (sol-attn) runs dense under its own min_tokens, and its dense fallback skips the
+        model's preferred attention (core wrap_attn), so crossing the line costs more than the rows save (MPI-1748)."""
+        if self._skip is None:
+            full = image_rows + self._keep.numel() + text_rows
+            pruned = image_rows + int(self._keep.sum()) + text_rows
+            self._skip = bool(self.min_tokens) and pruned < self.min_tokens <= full
+            if self._skip:
+                _log(f"joint sequence {full} -> {pruned} would cross min_tokens {self.min_tokens}: not pruning")
+        return self._skip
 
     def keep(self, device):
         if self._keep is None:
@@ -100,14 +114,19 @@ class PruneWrapper:
         if ref_states is None and not ref_latents or not hasattr(model, "ref_ids"):
             return executor(x, timestep, context, ref_latents, transformer_options, *args, **kwargs)
         patched = []
+        image_rows = int(x.shape[-2]) * int(x.shape[-1])
         if ref_states is not None:  # base weight: early blocks already ran in extra_conds
             self.check(kwargs["ref_shapes"])
             keep = self.keep(ref_states.device)
+            if self.skip(image_rows, int(kwargs["txt_states"].shape[1])):
+                return executor(x, timestep, context, ref_latents, transformer_options, *args, **kwargs)
             kwargs = dict(kwargs)
             kwargs["ref_states"] = ref_states[:, keep]
         else:  # Turbo: early blocks run in this call, on the kept rows only
             self.check([r.shape[-2:] for r in ref_latents])
             keep = self.keep(x.device)
+            if self.skip(image_rows, int(context.shape[1])):
+                return executor(x, timestep, context, ref_latents, transformer_options, *args, **kwargs)
             emb = model.emb_in["image_cond"]
             emb_forward = emb.forward
             emb.forward = lambda t: emb_forward(t)[:, keep.to(t.device)]
@@ -135,6 +154,11 @@ class MpiFlux3PruneRefs:
     def INPUT_TYPES(cls):
         optional = {f"ref_image_{i}": ("IMAGE", {"tooltip": "The picture wired into the same slot of MpiFlux3References."})
                     for i in range(10)}
+        optional["min_tokens"] = ("INT", {"default": 0, "min": 0, "max": 1 << 20, "tooltip":
+                                          "Do not prune when it would take the joint sequence (image + references + "
+                                          "text) under this many tokens while the unpruned one is at or over it. Set it "
+                                          "to the sparse-attention node's min_tokens: under that line attention runs "
+                                          "dense, which is slower than the rows saved. 0 = always prune."})
         return {
             "required": {
                 "model": ("MODEL",),
@@ -156,7 +180,7 @@ class MpiFlux3PruneRefs:
     )
     FUNCTION = "doit"
 
-    def doit(self, model, positive, enabled, dense_first=True, **kwargs):
+    def doit(self, model, positive, enabled, dense_first=True, min_tokens=0, **kwargs):
         if not enabled:
             return (model,)
         refs = next((c[1]["reference_latents"] for c in positive if c[1].get("reference_latents")), [])
@@ -168,6 +192,6 @@ class MpiFlux3PruneRefs:
         future = _pool().submit(reference_keeps, shapes, images, dense_first)
         import comfy.patcher_extension
         m = model.clone()
-        m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, KEY, PruneWrapper(future, shapes))
+        m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, KEY, PruneWrapper(future, shapes, min_tokens))
         _log(f"{len(images)} picture(s) for {len(shapes)} reference(s), dense first {dense_first}")
         return (m,)

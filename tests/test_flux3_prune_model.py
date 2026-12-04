@@ -101,6 +101,21 @@ def test_partial_prune_changes_the_output_and_stays_finite():
     assert none_patched(model)
 
 
+def test_min_tokens_skips_only_a_prune_that_crosses_it():
+    # joint sequence: 6x8 image + 6x8 + 5x7 references + 5 text = 136 rows; half of reference 2 dropped -> 118
+    k = torch.ones(SHAPES[1][0] * SHAPES[1][1], dtype=torch.bool)
+    k[::2] = False
+    for flow_map, precomputed in ((False, True), (False, False), (True, False)):
+        model = tiny(flow_map)
+        base = run(model, None, precomputed)
+        pruned = run(model, wrapper([None, k]), precomputed)
+        for floor, same_as in ((130, base), (136, base), (110, pruned), (200, pruned), (0, pruned)):
+            w = fp.PruneWrapper([None, k], SHAPES, floor)
+            d = (run(model, w, precomputed) - same_as).abs().max().item()
+            assert d == 0.0, (flow_map, precomputed, floor, d)
+        assert none_patched(model)
+
+
 def test_dense_first_and_mismatch():
     calls = []
     real = fp.token_keep
