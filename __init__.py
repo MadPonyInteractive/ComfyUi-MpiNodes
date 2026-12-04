@@ -115,6 +115,7 @@ from .h3_prune import MpiH3PruneRefs
 from .bernini import MpiBerniniConditioning, MpiBerniniLength
 from .flux3 import MpiFlux3References
 from .flux3_prune import MpiFlux3PruneRefs
+from .qwen21_prune import MpiQwen21PruneRefs
 from .ph3 import MpiPH3ImageConditioning, MpiPH3Sigmas, MpiPH3UpsamplerImages
 from .vram import MpiClearVram, MpiClearVramEnd
 from .sampler import MpiStepWindowedSampler, MpiWindowedSampler
@@ -303,6 +304,7 @@ NODE_CLASS_MAPPINGS = {
     "MpiBerniniLength": MpiBerniniLength,
     "MpiFlux3References": MpiFlux3References,
     "MpiFlux3PruneRefs": MpiFlux3PruneRefs,
+    "MpiQwen21PruneRefs": MpiQwen21PruneRefs,
     "MpiPH3ImageConditioning": MpiPH3ImageConditioning,
     "MpiPH3UpsamplerImages": MpiPH3UpsamplerImages,
     "MpiPH3Sigmas": MpiPH3Sigmas,
@@ -462,6 +464,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MpiBerniniLength": "Mpi Bernini Length",
     "MpiFlux3References": "Mpi FLUX 3 References",
     "MpiFlux3PruneRefs": "Mpi FLUX 3 Prune References",
+    "MpiQwen21PruneRefs": "Mpi Qwen-Image 2.1 Prune References",
     "MpiPH3ImageConditioning": "Mpi P-H3 Image Conditioning",
     "MpiPH3UpsamplerImages": "Mpi P-H3 Upsampler Images",
     "MpiPH3Sigmas": "Mpi P-H3 Sigmas (denoise)",
