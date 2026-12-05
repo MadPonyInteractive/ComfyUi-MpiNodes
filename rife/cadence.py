@@ -84,21 +84,50 @@ def analyse(steps, times):
     }
 
 
-def plan_output(pic_times, duration, fps, snap=0.05):
+def cut_gaps(new, times, cuts, tolerance=0.1):
+    """The picture gaps that cross a cut: {k} where picture k ends one shot and picture k+1 starts the next.
+
+    new: the new-picture mask from analyse; times: the frames' own timestamps (the same seconds as the
+    decode's pts, NOT shifted to the first frame); cuts: the first frame of each new shot, in those seconds
+    (Cubric Studio's findCuts `at`, services/videoCuts.js: the one cut finder, so this module keeps none).
+    A cut more than `tolerance` from every frame is not this clip's and is skipped.
+    """
+    t = np.asarray(times, dtype=np.float64)[: len(new)]
+    pic_frames = np.flatnonzero(new)
+    gaps = set()
+    for c in cuts:
+        i = int(np.argmin(np.abs(t - c))) if len(t) else 0
+        if not len(t) or abs(t[i] - c) > tolerance:
+            continue
+        k = int(np.searchsorted(pic_frames, i, side="left"))  # the new shot's first picture: at frame i or after
+        if 0 < k < len(pic_frames):
+            gaps.add(k - 1)
+    return gaps
+
+
+def plan_output(pic_times, duration, fps, snap=0.05, cut_gaps=()):
     """For each output frame n (time n / fps): (k, s) = between pictures k and k+1, at fraction s.
 
     s within `snap` of 0 or 1 is snapped to the picture itself, so a padded clip's frames come back
     exactly and no network call is spent on a 2 ms difference.
+
+    A gap in `cut_gaps` crosses a cut: nothing is made there (a blend would be half one shot, half the
+    next). The old shot's last picture holds until the new shot's first picture appears, as in the source.
     """
     pt = np.asarray(pic_times, dtype=np.float64)
     count = max(int(round(duration * fps)), 1)
     out = []
     for n in range(count):
         t = n / fps
-        k = int(np.searchsorted(pt, t + 1e-9, side="right") - 1)
+        # 0.1 ms: ffmpeg prints pts_time to 6 decimals, so a picture ON an output frame (8.666667 against
+        # 208 / 24) reads a hair late; at a cut that held the old shot one frame too long (MPI-1769)
+        k = int(np.searchsorted(pt, t + 1e-4, side="right") - 1)
         k = max(k, 0)
         if k >= len(pt) - 1:
             out.append((len(pt) - 1, 0.0))
+            continue
+        if k in cut_gaps:
+            out.append((k, 0.0))
             continue
         s = float((t - pt[k]) / (pt[k + 1] - pt[k]))
         if s <= snap:

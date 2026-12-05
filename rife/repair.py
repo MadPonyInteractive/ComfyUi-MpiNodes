@@ -34,7 +34,7 @@ from ..help_funcs import (
 )
 from ..video import VIDEO_EXTS
 from ..video_stream import VideoStream, probe
-from .cadence import analyse, plan_output
+from .cadence import analyse, cut_gaps, plan_output
 from .nodes import CKPT_NAME_VER_DICT, MpiRifeVFI, build_scale_list
 
 PASSTHROUGH = ["-fps_mode", "passthrough"]  # frame i is the file's frame i: no duplicates, no drops
@@ -85,6 +85,7 @@ class MpiRepairCadence:
             },
             "optional": {
                 "string": PICKER_STRING_INPUT,
+                "cuts": ("STRING", {"default": "", "tooltip": "Where the clip cuts: the first frame of each new shot, in seconds, comma-separated (Cubric Studio passes its cut finder's times). Nothing is blended across a cut: the old shot holds until the new one starts."}),
             },
         }
 
@@ -98,7 +99,8 @@ class MpiRepairCadence:
         "Rebuilds steady motion in a clip that repeats or drops frames (screen recordings, video calls, "
         "phone clips): finds the new pictures and when each really happened, then fills a frame every "
         "1/fps between them with RIFE 4.7 at the exact timestep. Frames that fall on a picture are kept "
-        "as they are; length and audio are kept. Streams, so RAM stays flat. `report` is JSON: verdict "
+        "as they are; length and audio are kept. `cuts` (seconds of each new shot's first frame) keeps "
+        "RIFE off a cut: the old shot holds until the new one starts. Streams, so RAM stays flat. `report` is JSON: verdict "
         "(clean / padded / stutter), pictures per second, stutter share."
     )
 
@@ -106,7 +108,7 @@ class MpiRepairCadence:
     def VALIDATE_INPUTS(cls, video=None):
         return True  # same reason as MpiLoadVideoUpload: injected names are not in the list
 
-    def run(self, ckpt_name, video, fps=24.0, filename_prefix="MpiVideo", string=""):
+    def run(self, ckpt_name, video, fps=24.0, filename_prefix="MpiVideo", string="", cuts=""):
         path = next((p for p in map(resolve_input_file, picked_names(video, string)) if p and os.path.isfile(p)), None)
         if not path:
             raise RuntimeError(f"[MpiRepairCadence] no video to repair (string={string!r}, video={video!r}).")
@@ -115,13 +117,15 @@ class MpiRepairCadence:
         steps, times = measure(ffmpeg, path)
         a = analyse(steps, times)
         out_fps = float(fps) if fps and fps > 0 else src_fps
-        plan = plan_output(a["pic_times"], a["duration"], out_fps)
         is_pic = a["new"]
+        # No picture is blended across a cut (a RIFE frame there is half one shot, half the next, MPI-1769)
+        gaps = cut_gaps(is_pic, times, [float(c) for c in re.findall(r"-?\d+(?:\.\d+)?", cuts or "")])
+        plan = plan_output(a["pic_times"], a["duration"], out_fps, cut_gaps=gaps)
         report = {
             "verdict": a["verdict"], "source_fps": round(src_fps, 3), "out_fps": out_fps,
             "frames": int(len(is_pic)), "pictures": int(is_pic.sum()), "real_fps": round(a["real_fps"], 2),
             "stutter_share": round(a["stutter_share"], 3), "out_frames": len(plan),
-            "made": sum(1 for _, s in plan if s > 0),
+            "made": sum(1 for _, s in plan if s > 0), "cuts": len(gaps),
         }
 
         device = get_torch_device()
