@@ -1036,14 +1036,231 @@ class MpiStepWindowedSampler(MpiWindowedSampler):
         return (out, out, info)
 
 
+def plan_chain(total, window, carry, grid=1):
+    """Cover [0, total) with windows of AT MOST `window` latent frames, each after
+    the first starting `carry` frames before the previous one ends.
+
+    The carry is the next window's preserved prefix, so unlike `plan_windows` the
+    overlap is EXACT: H3's prefix must be 39 / 90 / 141 video frames for its 40 Hz
+    audio to land on a whole step (MpiH3MaskedPrefix), and a last window pulled
+    back to full width would carry more than that. Instead every window gets the
+    same stride, the smallest that covers the clip in the fewest passes, and the
+    last one ends at the clip's end. `carry` must keep windows legal: the same
+    phase mod `grid` as `total` (12 latent = 39 frames for H3).
+    """
+    phase = total % grid
+    floor = grid + phase
+    window = max(floor, ((window - phase) // grid) * grid + phase)
+    if window >= total:
+        return [(0, total)]
+    widest = ((window - carry) // grid) * grid
+    if widest < grid:
+        raise ValueError(f"a window of {window} latent frames cannot carry {carry} "
+                         "and still make new frames; raise window_frames or lower carry_frames")
+    passes = 1 + -(-(total - window) // widest)
+    stride = -(-(-(-(total - carry) // passes)) // grid) * grid
+    spans = []
+    start = 0
+    while start + carry < total:
+        spans.append((start, min(start + stride + carry, total)))
+        start += stride
+    spans[-1] = (spans[-1][0], total)
+    return spans
+
+
+class MpiChainedWindowSampler(MpiWindowedSampler):
+    """Generates a long clip as a CHAIN of windows: each window is sampled in full,
+    in order, and the next one continues from the finished end of the one before.
+
+    The step-fused sampler blends windows at every noise level, so a window past
+    the first starts from an overlap that is still pure noise at the steps where a
+    face and a room are decided; with nothing finished to read it invents new
+    people (Cubric Studio MPI-1721: windowed H3 Extend lost both characters after
+    window 1 on every run). Here window N+1's first `carry_frames` are window N's
+    finished frames, written in and masked out of sampling, exactly as
+    MpiH3MaskedPrefix does for an Extend: the hand-over every H3 Extend piece
+    already uses, and it keeps the people (latent carry, not decoded pixels).
+    Video and audio are carried together. The clip's own noise mask (an Extend's
+    context, a Bridge's tail) is kept in the windows it falls in. Every window is
+    an ordinary full sample, so step caches (EasyCache) and multistep samplers
+    work as in one pass. Cost: the carried frames are re-read by every window.
+    """
+
+    DESCRIPTION = (
+        "Generates a clip too long for one pass as a chain of windows: each window "
+        "is sampled in full, in order, and the next continues from the previous "
+        "one's finished last frames (a masked prefix, like an Extend). Keeps people "
+        "and places across windows where blended windows lose them. Video and audio "
+        "are both carried. A clip that fits one window samples in a single ordinary "
+        "pass. Built for MiniMax H3: carry_frames 39 / 90 / 141 keep the audio on a "
+        "whole step."
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        types = super().INPUT_TYPES()
+        required = dict(types["required"])
+        required.pop("overlap_frames")
+        required["carry_frames"] = ("INT", {
+            "default": 39, "min": 1, "max": 100000,
+            "tooltip": "VIDEO frames each window takes from the end of the one before, "
+                       "finished and held, to continue from. 39 / 90 / 141 for MiniMax "
+                       "H3 (whole audio steps); 39 is what every H3 Extend piece carries.",
+        })
+        types["required"] = required
+        return types
+
+    def doit(self, noise, guider, sampler, sigmas, latent_image, window_frames,
+             carry_frames, frame_grid=5):
+        latent = latent_image.copy()
+        samples = comfy.sample.fix_empty_latent_channels(
+            guider.model_patcher,
+            latent_image["samples"],
+            latent_image.get("downscale_ratio_spacial", None),
+            latent_image.get("downscale_ratio_temporal", None),
+        )
+        latent["samples"] = samples
+        video, audio = _split_av(samples)
+        total = video.shape[2]
+        grid = max(1, frame_grid)
+        latent_format = getattr(guider.model_patcher.model, "latent_format", None)
+        ratio = getattr(latent_format, "temporal_downscale_ratio", 1)
+        causal = _is_ltxv(latent_format)
+        audio_dim = _audio_time_dim(latent_format)
+        audio_len = audio[0].shape[audio_dim] if audio else 0
+
+        def frames(t):
+            return latent_to_frames(t, grid, ratio, causal)
+
+        ceiling, source = window_frames, "set on the widget"
+        if window_frames <= 0:
+            spatial = getattr(latent_format, "spacial_downscale_ratio", 8)
+            area = video.shape[-1] * video.shape[-2] * spatial * spatial
+            usable = usable_vram(guider.model_patcher.load_device)
+            ceiling = auto_window_frames(area, usable, carry_frames, ltxv=causal)
+            source = f"auto: {usable / GIB:.1f} GiB usable VRAM at {area} px"
+        window = max(1, frames_to_latent(ceiling, grid, ratio, total, causal))
+        carry = frames_to_latent(carry_frames, grid, ratio, total, causal)
+        guides = _appended_guides(guider)
+        spans = [(0, total)] if guides else plan_chain(total, window, carry, grid)
+        disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
+        full_noise = noise.generate_noise(latent)
+
+        if len(spans) == 1:
+            info = (f"single pass: {total} latent frames ({frames(total)} video), "
+                    + ("LTXV guide frames are appended to this latent, and windows would cut them off"
+                       if guides else f"at or under the {ceiling}-frame ceiling ({source})")
+                    + ", so nothing was chained")
+            print(f"[MpiChainedWindowSampler] {info}")
+            out, out_denoised = self._sample_once(
+                guider, sampler, sigmas, latent, full_noise, noise.seed, disable_pbar)
+            return (out, out_denoised, info)
+
+        noise_video, noise_rest = _split_av(full_noise)
+        audio_spans = [_audio_span(s, e, total, grid, ratio, audio_len, causal) for s, e in spans]
+        info = (f"{len(spans)} chained windows, each carrying {frames(carry)} video frames "
+                f"({carry} latent) of the one before. Clip is {frames(total)} video frames "
+                f"({total} latent). Ceiling {ceiling} frames ({source}). spans={spans} "
+                f"audio={audio_spans}")
+        print(f"[MpiChainedWindowSampler] {info}")
+
+        mask = latent.get("noise_mask", None)
+        out_v = torch.zeros_like(video)
+        out_a = [torch.zeros_like(t) for t in audio] if audio else None
+        x0_v = None
+        x0_output = {}
+        callback, pbar = _span_progress(guider.model_patcher, sigmas.shape[-1] - 1,
+                                        len(spans), x0_output, disable_pbar)
+        for index, (start, end) in enumerate(spans):
+            a0, a1 = audio_spans[index]
+            held = spans[index - 1][1] - start if index else 0
+            held_a = audio_spans[index - 1][1] - a0 if index else 0
+            seg_v = video[:, :, start:end].clone()
+            seg_v[:, :, :held] = out_v[:, :, start:start + held]
+            seg_a = None
+            if audio:
+                seg_a = [t.narrow(audio_dim, a0, a1 - a0).clone() for t in audio]
+                for s, full in zip(seg_a, out_a):
+                    s.narrow(audio_dim, 0, held_a).copy_(full.narrow(audio_dim, a0, held_a))
+            seg_mask = self._window_mask(mask, seg_v, seg_a, start, end, total,
+                                         (a0, a1, audio_len, audio_dim), held, held_a, audio_dim)
+            seg_noise = _rejoin_av(noise_video[:, :, start:end],
+                                   _slice_rest(noise_rest, a0, a1, audio_len, audio_dim))
+            x0_output.clear()
+            print(f"[MpiChainedWindowSampler] window {index + 1}/{len(spans)} latent frames "
+                  f"{start}-{end}, first {held} carried")
+            with _window_positions(guider, start), \
+                    _window_keyframes(guider, start, end, total, (a0, a1)):
+                result = guider.sample(
+                    seg_noise, _rejoin_av(seg_v, seg_a), sampler, sigmas,
+                    denoise_mask=seg_mask, callback=callback(index),
+                    disable_pbar=True, seed=noise.seed)
+            result = result.to(comfy.model_management.intermediate_device())
+            res_v, res_a = _split_av(result)
+            out_v[:, :, start + held:end] = res_v[:, :, held:].to(out_v.dtype)
+            if audio:
+                for full, part in zip(out_a, res_a):
+                    full.narrow(audio_dim, a0 + held_a, a1 - a0 - held_a).copy_(
+                        part.narrow(audio_dim, held_a, a1 - a0 - held_a))
+            seg_x0 = self._extract_x0(x0_output, result)
+            if seg_x0 is not None:
+                if x0_v is None:
+                    x0_v = out_v.clone()
+                x0_v[:, :, start + held:end] = seg_x0[:, :, held:].to(x0_v.device, x0_v.dtype)
+        if pbar is not None:
+            pbar.close()
+
+        out = latent.copy()
+        out.pop("downscale_ratio_spacial", None)
+        out.pop("downscale_ratio_temporal", None)
+        out.pop("noise_mask", None)
+        out["samples"] = _rejoin_av(out_v, out_a)
+        if x0_v is None:
+            return (out, out, info)
+        out_denoised = out.copy()
+        out_denoised["samples"] = _rejoin_av(
+            guider.model_patcher.model.process_latent_out(x0_v.cpu()), out_a)
+        return (out, out_denoised, info)
+
+    @classmethod
+    def _window_mask(cls, mask, seg_v, seg_a, start, end, total, audio_span, held, held_a, audio_dim):
+        """The clip's own mask for this window, with the carried prefix held (0).
+
+        A window with nothing carried and no clip mask needs no mask at all; once a
+        prefix is held every stream needs one, so a missing half is made all-ones
+        (generate) at the window's own size.
+        """
+        part = None if mask is None else cls._slice_mask(mask, start, end, total, audio_span)
+        if part is None and not held:
+            return None
+        if getattr(part, "is_nested", False):
+            head, *rest = [t.clone() for t in part.unbind()]
+        else:
+            head = part.clone() if part is not None else None
+            rest = None
+        if head is None or head.ndim < 3 or head.shape[2] != seg_v.shape[2]:
+            head = torch.ones((1, 1) + tuple(seg_v.shape[2:]), dtype=torch.float32)
+        head[:, :, :held] = 0.0
+        if seg_a is None:
+            return head
+        if not rest:
+            rest = [torch.ones((1, 1) + tuple(t.shape[2:]), dtype=torch.float32) for t in seg_a]
+        for t in rest:
+            if t.ndim > max(audio_dim, -audio_dim - 1) and held_a:
+                t.narrow(audio_dim, 0, held_a).zero_()
+        return NestedTensor([head] + rest)
+
+
 NODE_CLASS_MAPPINGS = {
     "MpiWindowedSampler": MpiWindowedSampler,
     "MpiStepWindowedSampler": MpiStepWindowedSampler,
+    "MpiChainedWindowSampler": MpiChainedWindowSampler,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "MpiWindowedSampler": "Mpi Windowed Sampler",
     "MpiStepWindowedSampler": "Mpi Step Windowed Sampler",
+    "MpiChainedWindowSampler": "Mpi Chained Window Sampler",
 }
 
 

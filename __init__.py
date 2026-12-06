@@ -118,7 +118,7 @@ from .flux3_prune import MpiFlux3PruneRefs
 from .qwen21_prune import MpiQwen21PruneRefs
 from .ph3 import MpiPH3ImageConditioning, MpiPH3Sigmas, MpiPH3UpsamplerImages
 from .vram import MpiClearVram, MpiClearVramEnd
-from .sampler import MpiStepWindowedSampler, MpiWindowedSampler
+from .sampler import MpiChainedWindowSampler, MpiStepWindowedSampler, MpiWindowedSampler
 from .video import MpiAudioRange, MpiAudioSplice, MpiHasAudio, MpiSaveVideo, MpiLoadVideo, MpiLoadAudio, MpiLoadVideoUpload, MpiLoadAudioUpload
 from .latent import MpiSaveLatent, MpiLoadLatent, MpiStageLatents, MpiLatentUpscale, MpiH3WindowJoin
 from .preview import MpiVideoSamplingPreview, MpiTinyVaeLoader
@@ -312,6 +312,7 @@ NODE_CLASS_MAPPINGS = {
     "MpiClearVramEnd": MpiClearVramEnd,
     "MpiWindowedSampler": MpiWindowedSampler,
     "MpiStepWindowedSampler": MpiStepWindowedSampler,
+    "MpiChainedWindowSampler": MpiChainedWindowSampler,
     "MpiAudioRange": MpiAudioRange,
     "MpiAudioSplice": MpiAudioSplice,
     "MpiHasAudio": MpiHasAudio,
@@ -472,6 +473,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MpiClearVramEnd": "Mpi Clear Vram End",
     "MpiWindowedSampler": "Mpi Windowed Sampler",
     "MpiStepWindowedSampler": "Mpi Step Windowed Sampler",
+    "MpiChainedWindowSampler": "Mpi Chained Window Sampler",
     "MpiAudioRange": "Mpi Audio Range",
     "MpiAudioSplice": "Mpi Audio Splice",
     "MpiHasAudio": "Mpi Has Audio",
