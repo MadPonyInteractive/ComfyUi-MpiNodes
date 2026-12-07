@@ -99,6 +99,49 @@ def test_an_open_mouths_two_lips_both_count_and_a_speck_does_not():
     assert kept[100:106, 100:140].all() and kept[120:126, 100:140].all() and not kept[60, 120]
 
 
+def _objects(lips, face):
+    """The mouth track one object at a time, (N, k, H, W): the lips, a whole-face object, a long beard hanging below."""
+    beard = torch.zeros_like(lips)
+    for i in range(N):
+        x0 = 40 + 3 * i
+        beard[i, 20 + 45:H - 10, x0 - 5:x0 + 45] = 1  # from the cheeks down past the face box (c11)
+    return torch.stack([lips, face, beard], 1)
+
+
+def test_a_whole_face_or_beard_object_is_not_taken_for_lips():
+    # 'mouth, lips and jaw' also tracked the whole face (moustache, c06) or the beard (c11): the cut jumped to the
+    # face top and the mask covered the eyes (MPI-538, 2026-12-07)
+    img, face, lips = _clip()
+    _, a, _, la = track_crop(img, face, lips, size=128, zoom=False)
+    _, b, _, lb = track_crop(img, face, size=128, zoom=False, mouth_objects=_objects(lips, face))
+    assert torch.equal(a, b) and torch.equal(la, lb)
+    _, old, _, _ = track_crop(img, face, _objects(lips, face).any(1).float(), size=128, zoom=False)
+    top = lambda m: int(torch.nonzero(m.any(1)).flatten()[0])
+    assert top(old[4]) < top(b[4])  # the union (today's wiring) puts the mask's top higher
+
+
+def test_lips_below_the_face_box_count_with_mouth_objects():
+    # SAM3 'face' stops above a beard, and the lips sit under its box (c11, c12): they must still be re-made
+    img, face, lips = _clip()
+    low = torch.zeros_like(lips)
+    low[:, 20 + 62:20 + 68, :] = lips[:, 20 + 42:20 + 48, :]  # the lips 20 px lower: below the 60 px face box
+    _, m, info, _ = track_crop(img, face, size=128, zoom=False, mouth_objects=_objects(low, face))
+    s, (ox, oy) = info["sides"][4], info["origins"][4]
+    big = torch.nn.functional.interpolate(m[4][None, None], size=(s, s), mode="nearest")[0, 0] > 0.5
+    assert big[low[4, oy:oy + s, ox:ox + s].bool()].all()
+
+
+def test_a_frame_without_lips_takes_its_neighbours_cut_and_lips():
+    img, face, lips = _clip()
+    gap = lips.clone()
+    gap[4] = 0  # the lips object is missing on frame 4 (c11: 48/124 frames only)
+    _, a, _, _ = track_crop(img, face, size=128, zoom=False, mouth_objects=_objects(lips, face))
+    _, b, _, _ = track_crop(img, face, size=128, zoom=False, mouth_objects=_objects(gap, face))
+    top = lambda m: int(torch.nonzero(m.any(1)).flatten()[0])
+    assert abs(top(a[4]) - top(b[4])) <= 2  # without the interpolation: the cut half way down the face
+    assert float((a[4] - b[4]).abs().mean()) < 0.02  # and the lips' rectangle stands in for the lips
+
+
 def test_the_cut_is_smoothed_over_frames():
     img, face, lips = _clip()
     tall = lips.clone()

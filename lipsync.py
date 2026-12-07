@@ -11,6 +11,7 @@ _MIN_PX = 20  # a mask with fewer pixels than this on a frame is "no face on thi
 _GRADE_FRAMES = 3
 _LIPS_FREE_GROW = 40  # px at a 512 crop: the bench's lips-free guide mask (MPI-538 fix A4)
 _LIPS_MIN_SHARE = 0.1  # a mouth-mask blob under this share of the biggest is a speck, not lip (an open mouth's two lips stay)
+_LIPS_MAX_SHARE = 0.15  # a mouth-track object bigger than this share of the face box is a face/beard/jaw, not lips (lips 0.01-0.06)
 
 
 def _box(m):
@@ -93,7 +94,28 @@ def _dilate(m, r):
     return x[0, 0] if m.dim() == 2 else x[:, 0]
 
 
-def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.9, top_cut=0.35, hard_cut=False):
+def _lips_of_objects(objs, box):
+    """The lips among one frame's mouth-track objects (k, H, W): every object no bigger than _LIPS_MAX_SHARE of the
+    face box whose centre sits across the face and from 0.4 of its height down to 0.6 of a face below it. 'mouth,
+    lips and jaw' also tracks the whole face (a moustache face, c06: 116/124 frames) and a beard (c11, mostly BELOW the
+    face box, which SAM3 'face' stops above the beard; the lips sit under that box too), and both used to count as lips
+    (MPI-538)."""
+    x0, y0, x1, y1 = box
+    fw, fh = x1 - x0 + 1, y1 - y0 + 1
+    out = torch.zeros(objs.shape[1:], dtype=torch.bool)
+    for o in objs:
+        px = int(o.sum())
+        if px < _MIN_PX or px > _LIPS_MAX_SHARE * fw * fh:
+            continue
+        bx0, by0, bx1, by1 = _box(o)
+        cx, cy = (bx0 + bx1) / 2, (by0 + by1) / 2
+        if x0 <= cx <= x1 and y0 + 0.4 * fh <= cy <= y1 + 0.6 * fh:
+            out |= o
+    return out
+
+
+def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.9, top_cut=0.35, hard_cut=False,
+               mouth_objects=None):
     """Per frame: a square around the face (box smoothed over 7 frames so the crop does not shake), scaled to
     size x size, and the lower-face mask in the same space.
 
@@ -107,6 +129,10 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
     50-110 px above the lips on some frames, and the lips' top jumped up to them, putting the cut on the eyes on
     half of a streamer's frames (MPI-538, STR1). The cut is smoothed over 7 frames like the box, so it no longer
     jumps between frames.
+    mouth_objects (instead of mouth_mask): the mouth track's objects one by one, a (n, k, H, W) tensor or a callable
+    frame -> (k, H, W) bool; the lips are picked per frame by _lips_of_objects, so they may lie below the face box.
+    A frame with a face but no lips takes the cut and a lips box (as a filled rectangle) interpolated, in face-box
+    terms, from the frames that have lips; with no lips anywhere the cut sits half way down the face.
     Frames with no face get an empty mask and an interpolated crop.
     Also returned: the lips-free mask, 1 everywhere but 0 over the lips grown by 40 px at 512 (scaled with size),
     for source frames used as LTXVAddGuide keyframes: they hold the head and jaw, the lips stay free."""
@@ -124,16 +150,42 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
 
     def lips_at(i):
         x0, y0, x1, y1 = fb[i]
-        inbox = torch.zeros(h, w, dtype=torch.bool)
-        inbox[y0:y1 + 1, x0:x1 + 1] = True
-        lips = mouth[i] & inbox
+        if mouth_objects is not None:
+            objs = mouth_objects(i) if callable(mouth_objects) else mouth_objects[i]
+            lips = (_lips_of_objects(_masks(objs, objs.shape[0], h, w), fb[i]) if objs.shape[0]
+                    else torch.zeros(h, w, dtype=torch.bool))
+        else:
+            inbox = torch.zeros(h, w, dtype=torch.bool)
+            inbox[y0:y1 + 1, x0:x1 + 1] = True
+            lips = mouth[i] & inbox
         return _blobs(lips, _LIPS_MIN_SHARE) if int(lips.sum()) >= _MIN_PX else lips
 
     lips_of = {i: lips_at(i) for i in idx}  # once a frame: the cut and the crop both need it
+    # The lips box in face-box terms (0 = the box's left/top, 1 = its right/bottom), for frames that have lips
+    rel = {}
+    for i in idx:
+        lb = _box(lips_of[i])
+        if lb:
+            x0, y0, x1, y1 = fb[i]
+            fw_i, fh_i = x1 - x0 + 1, y1 - y0 + 1
+            rel[i] = ((lb[0] - x0) / fw_i, (lb[1] - y0) / fh_i, (lb[2] - x0) / fw_i, (lb[3] - y0) / fh_i)
+    have = sorted(rel)
     cuts = []
     for i in idx:
-        lb, (_, y0, _, y1) = _box(lips_of[i]), fb[i]
-        cuts.append(lb[1] - top_cut * (lb[1] - y0) if lb else (y0 + y1) / 2)
+        x0, y0, x1, y1 = fb[i]
+        if not have:
+            cuts.append((y0 + y1) / 2)
+            continue
+        if i not in rel:  # no lips on this frame: the neighbours' lips box, as a filled rectangle
+            r = [float(np.interp(i, have, [rel[j][k] for j in have])) for k in range(4)]
+            fw_i, fh_i = x1 - x0 + 1, y1 - y0 + 1
+            lx0, ly0 = int(round(x0 + r[0] * fw_i)), int(round(y0 + r[1] * fh_i))
+            lx1, ly1 = int(round(x0 + r[2] * fw_i)), int(round(y0 + r[3] * fh_i))
+            box = torch.zeros(h, w, dtype=torch.bool)
+            box[max(0, ly0):max(0, ly1 + 1), max(0, lx0):max(0, lx1 + 1)] = True
+            lips_of[i] = box
+        lt = _box(lips_of[i])[1] if _box(lips_of[i]) else (y0 + y1) / 2
+        cuts.append(lt - top_cut * (lt - y0))
     cut_sm = _smooth(np.interp(range(n), idx, cuts)[:, None])[:, 0]
     fw, fh = sm[:, 2] - sm[:, 0], sm[:, 3] - sm[:, 1]
     fs = np.maximum(fw, fh)
@@ -354,6 +406,7 @@ class MpiFaceTrackCrop:
             },
             "optional": {
                 "mouth_mask": ("MASK", {"tooltip": "SAM3 'mouth, lips and jaw' (any number of objects): its pixels inside the face count as lips."}),
+                "mouth_track": ("SAM3_TRACK_DATA", {"tooltip": "SAM3 'mouth, lips and jaw' track itself (wins over mouth_mask): the lips are picked object by object, so a whole-face or beard object is not taken for lips and lips below the face box still count."}),
             },
         }
 
@@ -368,8 +421,21 @@ class MpiFaceTrackCrop:
     )
     FUNCTION = "doit"
 
-    def doit(self, images, face_mask, size, zoom, scale, top_cut, hard_cut, mouth_mask=None):
-        return track_crop(images, face_mask, mouth_mask, size, zoom, scale, top_cut, hard_cut)
+    def doit(self, images, face_mask, size, zoom, scale, top_cut, hard_cut, mouth_mask=None, mouth_track=None):
+        objects = None
+        if mouth_track is not None:
+            packed = mouth_track["packed_masks"]
+            if packed is not None:
+                packed = packed.cpu()  # bit-packed, small; the crop runs after MpiClearVram anyway
+            if packed is None:  # the track found nothing: no lips anywhere
+                objects = torch.zeros(images.shape[0], 0, 8, 8, dtype=torch.bool)
+            else:
+                from comfy.ldm.sam3.tracker import unpack_masks  # type: ignore  # ComfyUI only here, the core stays torch-only
+
+                def objects(i):  # one frame at a time: every object of a long clip at full size would not fit in RAM
+                    return unpack_masks(packed[i:i + 1])[0].cpu()
+        return track_crop(images, face_mask, None if objects is not None else mouth_mask, size, zoom, scale, top_cut,
+                          hard_cut, mouth_objects=objects)
 
 
 class MpiFaceTrackPaste:
