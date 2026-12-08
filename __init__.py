@@ -41,6 +41,7 @@ from .img import (
     MpiBoxMask,
     MpiInpaintHeal,
     MpiImageSplice,
+    MpiImageColorSpaceChunked,
 )
 from .text_list_replace import MpiTextListReplace
 from .text_list_join import MpiTextListJoin
@@ -256,6 +257,7 @@ NODE_CLASS_MAPPINGS = {
     "MpiLoadImage": MpiLoadImage,
     "MpiCrop": MpiCrop,
     "MpiImageSplice": MpiImageSplice,
+    "MpiImageColorSpaceChunked": MpiImageColorSpaceChunked,
     "MpiMaskSquareBbox": MpiMaskSquareBbox,
     "MpiMaskBbox": MpiMaskBbox,
     "MpiMaskFillHoles": MpiMaskFillHoles,
@@ -417,6 +419,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MpiLoadImage": "Mpi Load Image",
     "MpiCrop": "Mpi Crop",
     "MpiImageSplice": "Mpi Image Splice",
+    "MpiImageColorSpaceChunked": "Mpi Image Color Space (Chunked)",
     "MpiMaskSquareBbox": "Mpi Mask Square Bbox",
     "MpiMaskBbox": "Mpi Mask Bbox",
     "MpiMaskFillHoles": "Mpi Mask Fill Holes",

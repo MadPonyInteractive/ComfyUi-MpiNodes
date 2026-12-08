@@ -1294,6 +1294,58 @@ class MpiImageSplice:
         return (out,)
 
 
+COLOR_SPACES = ["sRGB", "HDR", "HDR ACEScct", "HDR LogC3", "HDR PQ", "linear", "linear ACEScg"]
+
+
+def color_space_needs_whole_batch(source, destination):
+    """Core ImageColorSpace tone-maps across the WHOLE batch on SDR output and on PQ to HLG:
+    one chunk at a time would map each chunk on its own and change the picture."""
+    return destination == "sRGB" or (source == "HDR PQ" and destination == "HDR")
+
+
+class MpiImageColorSpaceChunked:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "source": (COLOR_SPACES, {"default": "sRGB", "tooltip": "Color space of the input pixels."}),
+                "destination": (COLOR_SPACES, {"default": "sRGB", "tooltip": "Color space of the output pixels."}),
+                "chunk_frames": ("INT", {"default": 8, "min": 1, "max": 4096, "tooltip": "Frames converted at a time. RAM above the output is this many frames times ~6."}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("image",)
+    CATEGORY = "MpiNodes/ImgOps"
+    DESCRIPTION = (
+        "Core 'Convert Image Color Space', a few frames at a time into one output. Core "
+        "converts the whole clip at once in float32 and needs 5-7 extra copies of it "
+        "while it runs: a 97-frame 2K clip is ~4 GB a copy, so one conversion asked for "
+        "~25 GB more. Same maths (core's own node runs on each chunk). SDR output and "
+        "PQ to HLG tone-map across the whole batch, so those run whole, as core does."
+    )
+    FUNCTION = "doit"
+
+    def doit(self, image, source, destination, chunk_frames):
+        from comfy_extras.nodes_images import ImageColorSpace  # type: ignore
+
+        def convert(frames):
+            result = ImageColorSpace.execute(frames, source, destination)
+            return result.args[0] if hasattr(result, "args") else result[0]
+
+        frames = image.shape[0]
+        if source == destination or frames <= chunk_frames or color_space_needs_whole_batch(source, destination):
+            return (convert(image),)
+        first = convert(image[:chunk_frames])
+        out = torch.empty((frames,) + tuple(first.shape[1:]), dtype=first.dtype, device=first.device)
+        out[:chunk_frames] = first
+        del first
+        for start in range(chunk_frames, frames, chunk_frames):
+            out[start:start + chunk_frames] = convert(image[start:start + chunk_frames])
+        return (out,)
+
+
 if __name__ == "__main__":
     # square_bbox_from_mask: tight box -> centered square, clamped to image
     m = torch.zeros((100, 200))
