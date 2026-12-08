@@ -297,6 +297,18 @@ def _appended_guides(guider):
     return False
 
 
+LOOP_SINGLE_PASS = "the model is a seamless loop (Mpi Video Loop), which wraps the whole clip"
+
+
+def _looped(guider):
+    """True when the model carries MpiVideoLoop (loop.py). The loop wraps the WHOLE clip's end onto
+    its start at every step; a window is not the clip, and would be wrapped onto itself. Sampled in
+    one pass."""
+    mp = getattr(guider, "model_patcher", None)
+    opts = getattr(mp, "model_options", None) or {}
+    return bool(opts.get("transformer_options", {}).get("mpi_video_loop"))
+
+
 def _audio_span(start, end, total, grid, ratio, ref_len, causal=False):
     """Audio token span [a0, a1) matching the video latent window [start, end).
 
@@ -595,7 +607,8 @@ class MpiWindowedSampler:
         overlap = frames_to_latent(overlap_frames, grid, ratio, max(0, window - 1), causal)
 
         guides = _appended_guides(guider)
-        spans = [(0, total)] if guides else plan_windows(total, window, overlap, grid)
+        looped = _looped(guider)
+        spans = [(0, total)] if guides or looped else plan_windows(total, window, overlap, grid)
         disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
 
         # One noise field for the whole clip, sliced per window. Generating noise
@@ -607,7 +620,8 @@ class MpiWindowedSampler:
 
         if len(spans) == 1:
             info = (f"single pass: {total} latent frames ({frames(total)} video), "
-                    + ("LTXV guide frames (first / last frame or a reference video) are "
+                    + (LOOP_SINGLE_PASS if looped else
+                       "LTXV guide frames (first / last frame or a reference video) are "
                        "appended to this latent, and windows would cut them off"
                        if guides else
                        f"at or under the {ceiling}-frame ceiling ({source})")
@@ -923,15 +937,17 @@ class MpiStepWindowedSampler(MpiWindowedSampler):
             source = f"auto: {usable / GIB:.1f} GiB usable VRAM at {area} px"
         window = max(1, frames_to_latent(ceiling, grid, ratio, total, causal))
         overlap = frames_to_latent(overlap_frames, grid, ratio, max(0, window - 1), causal)
-        spans = ([(0, total)] if _appended_guides(guider)
+        spans = ([(0, total)] if _appended_guides(guider) or _looped(guider)
                  else plan_windows(total, window, overlap, grid))
         disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
 
         full_noise = noise.generate_noise(latent)
         if len(spans) == 1:
             info = (f"single pass: {total} latent frames "
-                    f"({latent_to_frames(total, grid, ratio, causal)} video), at or under the "
-                    f"{ceiling}-frame ceiling ({source}), so nothing was windowed")
+                    f"({latent_to_frames(total, grid, ratio, causal)} video), "
+                    + (LOOP_SINGLE_PASS if _looped(guider) else
+                       f"at or under the {ceiling}-frame ceiling ({source})")
+                    + ", so nothing was windowed")
             print(f"[MpiStepWindowedSampler] {info}")
             out, out_denoised = self._sample_once(
                 guider, sampler, sigmas, latent, full_noise, noise.seed, disable_pbar)
@@ -1142,13 +1158,15 @@ class MpiChainedWindowSampler(MpiWindowedSampler):
         window = max(1, frames_to_latent(ceiling, grid, ratio, total, causal))
         carry = frames_to_latent(carry_frames, grid, ratio, total, causal)
         guides = _appended_guides(guider)
-        spans = [(0, total)] if guides else plan_chain(total, window, carry, grid)
+        looped = _looped(guider)
+        spans = [(0, total)] if guides or looped else plan_chain(total, window, carry, grid)
         disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
         full_noise = noise.generate_noise(latent)
 
         if len(spans) == 1:
             info = (f"single pass: {total} latent frames ({frames(total)} video), "
-                    + ("LTXV guide frames are appended to this latent, and windows would cut them off"
+                    + (LOOP_SINGLE_PASS if looped else
+                       "LTXV guide frames are appended to this latent, and windows would cut them off"
                        if guides else f"at or under the {ceiling}-frame ceiling ({source})")
                     + ", so nothing was chained")
             print(f"[MpiChainedWindowSampler] {info}")
