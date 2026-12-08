@@ -308,6 +308,8 @@ Grey depth, near = white, with **Video Depth Anything** (Apache-2.0, ByteDance) 
 |---|---|
 | **MpiDepthImage** | A depth map of each picture at its own size, scaled to its own nearest and farthest point. |
 | **MpiDepthVideo** | A depth video of a video file: same size, frame count and fps, AAC audio copied untouched. Video Depth Anything's own 32-frame windows (so it does not flicker), streamed: RAM stays at two windows of frames on any clip length, the raw depth spills to a temp file and is greyed with the whole clip's range. Takes the file by `string` or picker; outputs the mp4 path. |
+| **MpiNormalImage** | A camera-space normal map of each picture at its own size with **MoGe-2**'s normal head (MIT, Microsoft; `scene3d/moge/model_v2.py`): red = right, blue = facing the camera, green = up (`OpenGL`) or down (`DirectX`). Weights: a `moge2_*.safetensors` in `models/depth/` holding the encoder, neck and normal head with its config in the file's `moge_config` metadata (Cubric Studio's re-save of `Ruicheng/moge-2-vitl-normal`). |
+| **MpiNormalVideo** | The same for a video file, frame by frame, streamed: same size, frame count and fps, audio copied. Takes the file by `string` or picker; outputs the mp4 path. |
 
 ### Panorama, Stems, Frame Interpolation
 

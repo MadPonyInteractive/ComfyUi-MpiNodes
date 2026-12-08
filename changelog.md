@@ -284,3 +284,5 @@
 - MpiImageScalePadColorChunked - added (core Upscale Image -> Pad Image mirror to a multiple -> Convert Image Color Space, a chunk at a time into one output, bit-identical; as three nodes they kept three whole clips alive through the graph) (Cubric Studio MPI-1796)
 - MpiSaveVideoChunked - added (core Create Video + Save Video with the colour conversion done a chunk at a time as core's writer walks the frames; byte-identical files. SDR to HDR's converted copies for its three saves ran a 54 GB Pod out of RAM at 4K) (Cubric Studio MPI-1796)
 - MpiSaveExrChunked - added (EXR frames through core Save Image (Advanced) a chunk at a time, conversion per chunk; byte-identical files) (Cubric Studio MPI-1796)
+- MpiNormalImage - added (camera-space normal map of a picture with MoGe-2's normal head, vendored slim in scene3d/moge/model_v2.py; OpenGL or DirectX green; weights moge2_*.safetensors in models/depth/) (Cubric Studio MPI-1793)
+- MpiNormalVideo - added (the same for a video file, frame by frame, streamed, sound kept) (Cubric Studio MPI-1793)
