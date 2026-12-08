@@ -1,11 +1,13 @@
 # MoGe-2 (MIT, Copyright (c) Microsoft Corporation; notice in LICENSE beside this file), from
 # moge/model/v2.py + moge/model/modules/{conv_stack,dinov2_encoder}.py at microsoft/MoGe 74fbce0.
 # Changed for ComfyUi-MpiNodes (Mad Pony Interactive, 2026, Cubric Studio MPI-1793): only the
-# surface-normal path is kept (encoder, neck, normal head; the point, mask and scale heads are
-# dropped and the shipped file carries none of their weights); the Hugging Face download, the hub
+# surface-normal path is kept (encoder, neck, normal head and the mask head that marks where there is
+# no surface; the point and scale heads are dropped and the shipped file carries none of their
+# weights); masked pixels are painted facing the camera, not zeroed; the Hugging Face download, the hub
 # loaders, ONNX mode and the training-only gradient-checkpointing wrappers are removed; weights load
 # from a local state dict whose config rides in the file's metadata; the DINOv2 backbone is the one
 # vendored for MoGe v1 (same network, same defaults).
+import contextlib
 import functools
 import itertools
 from typing import List, Literal, Optional, Sequence, Union
@@ -19,6 +21,7 @@ from .geometry import normalized_view_plane_uv
 
 BACKBONES = {"dinov2_vitl14": dinov2_vitl14}  # the encoder of the shipped moge-2-vitl-normal
 CONVENTIONS = ["OpenGL (Y up)", "DirectX (Y down)"]
+FACING = (0.0, 0.0, -1.0)  # OpenCV normal of a surface facing the camera: (0.5, 0.5, 1) in both colour codes
 
 
 def normal_rgb(normal, convention=CONVENTIONS[0]):
@@ -28,6 +31,12 @@ def normal_rgb(normal, convention=CONVENTIONS[0]):
     x, y, z = normal.unbind(-1)
     y = y if convention == CONVENTIONS[1] else -y
     return (torch.stack([x, y, -z], dim=1) * 0.5 + 0.5).clamp(0, 1)
+
+
+def paint_unmasked(normal, surface):
+    """[N, H, W, 3] normals, [N, H, W] bool (True = a real surface) -> the normals with every
+    other pixel set to FACING, the one flat colour that stays still from frame to frame."""
+    return torch.where(surface[..., None], normal, normal.new_tensor(FACING))
 
 
 class ResidualConvBlock(nn.Module):
@@ -105,7 +114,8 @@ class ConvStack(nn.Module):
             feature = self.input_blocks[i](in_features[i])
             x = feature if i == 0 else x + feature
             x = self.res_blocks[i](x)
-            with torch.autocast(device_type=x.device.type, dtype=torch.float32, enabled=self.fp32_output_projection):
+            with (torch.autocast(device_type=x.device.type, dtype=torch.float32) if self.fp32_output_projection
+                  else contextlib.nullcontext()):  # never enabled=False: that turns the caller's fp16 autocast off
                 out_features.append(self.output_blocks[i](x))
             if i < len(self.res_blocks) - 1:
                 x = self.resamplers[i](x)
@@ -134,18 +144,24 @@ class DINOv2Encoder(nn.Module):
 
 
 class MoGe2Normal(nn.Module):
-    """MoGe-2's encoder, neck and normal head: an image in, unit surface normals out, in OpenCV
-    camera space (x right, y down, z forward, so a surface facing the camera has z < 0)."""
+    """MoGe-2's encoder, neck, normal head and mask head: an image in, unit surface normals out, in
+    OpenCV camera space (x right, y down, z forward, so a surface facing the camera has z < 0). Where
+    the mask head finds no surface (sky, far haze) the normal is FACING: upstream zeroes those pixels,
+    but its per-frame guess there wobbles on video and a zero is not a valid normal for compositing.
+    A file saved without the mask head (moge2_vitl_normal.safetensors, before 2026-12-08) still loads
+    and paints nothing."""
 
-    KEEP = ("encoder.", "neck.", "normal_head.")  # the state-dict prefixes the shipped file holds
+    KEEP = ("encoder.", "neck.", "normal_head.", "mask_head.")  # the state-dict prefixes the shipped file holds
 
-    def __init__(self, encoder: dict, neck: dict, normal_head: dict, num_tokens_range: List[int] = (1200, 3600), **_unused_heads):
+    def __init__(self, encoder: dict, neck: dict, normal_head: dict, num_tokens_range: List[int] = (1200, 3600),
+                 mask_head: Optional[dict] = None, **_unused_heads):
         super().__init__()
         self.num_tokens_range = list(num_tokens_range)
         self.encoder = DINOv2Encoder(**encoder)
         self.neck = ConvStack(**neck)
         self.normal_head = ConvStack(**normal_head)
         self.normal_head.fp32_output_projection = True
+        self.mask_head = ConvStack(**mask_head) if mask_head else None
 
     @classmethod
     def from_state_dict(cls, sd, config):
@@ -168,9 +184,13 @@ class MoGe2Normal(nn.Module):
                                           dtype=image.dtype, device=image.device)
             uv = uv.permute(2, 0, 1).unsqueeze(0).expand(b, -1, -1, -1)
             features[level] = uv if features[level] is None else torch.cat([features[level], uv], dim=1)
-        normal = self.normal_head(self.neck(features))[-1]
-        normal = F.interpolate(normal, (h, w), mode="bilinear", align_corners=False)
-        return F.normalize(normal.permute(0, 2, 3, 1), dim=-1)
+        features = self.neck(features)
+        normal = F.interpolate(self.normal_head(features)[-1], (h, w), mode="bilinear", align_corners=False)
+        normal = F.normalize(normal.permute(0, 2, 3, 1), dim=-1)
+        if self.mask_head is None:
+            return normal
+        mask = F.interpolate(self.mask_head(features)[-1], (h, w), mode="bilinear", align_corners=False)
+        return paint_unmasked(normal, mask.squeeze(1).sigmoid() > 0.5)
 
     @torch.inference_mode()
     def infer(self, image, resolution_level: int = 9, use_fp16: bool = True):

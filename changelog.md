@@ -286,3 +286,4 @@
 - MpiSaveExrChunked - added (EXR frames through core Save Image (Advanced) a chunk at a time, conversion per chunk; byte-identical files) (Cubric Studio MPI-1796)
 - MpiNormalImage - added (camera-space normal map of a picture with MoGe-2's normal head, vendored slim in scene3d/moge/model_v2.py; OpenGL or DirectX green; weights moge2_*.safetensors in models/depth/) (Cubric Studio MPI-1793)
 - MpiNormalVideo - added (the same for a video file, frame by frame, streamed, sound kept) (Cubric Studio MPI-1793)
+- MpiNormalImage / MpiNormalVideo - sky painted flat: MoGe-2's mask head is kept and pixels with no surface are painted facing the camera (upstream zeroes them; its guess there wobbled on video). New weight moge2_vitl_normal_mask.safetensors; a file without the mask head still loads. fixed: the vendored ConvStack turned the caller's fp16 autocast off for a head without fp32 projection (Cubric Studio MPI-1793)

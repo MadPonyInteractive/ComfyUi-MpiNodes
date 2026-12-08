@@ -29,6 +29,10 @@ CONFIG = {
                     "dim_res_blocks": [64, 32, 32, 32, 32], "num_res_blocks": [0, 1, 1, 1, 0],
                     "res_block_in_norm": "none", "res_block_hidden_norm": "none",
                     "resamplers": ["conv_transpose", "conv_transpose", "conv_transpose", "bilinear"]},
+    "mask_head": {"dim_in": [64, 32, 32, 32, 32], "dim_out": [None, None, None, None, 1],
+                  "dim_res_blocks": [64, 32, 32, 32, 32], "num_res_blocks": [0, 1, 1, 1, 0],
+                  "res_block_in_norm": "none", "res_block_hidden_norm": "none",
+                  "resamplers": ["conv_transpose", "conv_transpose", "conv_transpose", "bilinear"]},
     "num_tokens_range": [1200, 3600],
 }
 
@@ -56,6 +60,35 @@ def test_slim_load_and_forward():
     assert n.shape == (1, 56, 84, 3)
     assert torch.allclose(n.norm(dim=-1), torch.ones(1, 56, 84), atol=1e-4)
     assert model.num_tokens(0) == 1200 and model.num_tokens(9) == 3600
+
+
+def test_sky_painted_facing_the_camera():
+    normal = torch.nn.functional.normalize(torch.rand(1, 2, 2, 3) - 0.5, dim=-1)
+    surface = torch.tensor([[[True, False], [False, True]]])
+    out = m.paint_unmasked(normal, surface)
+    assert torch.equal(out[surface], normal[surface])
+    for conv in m.CONVENTIONS:  # the sky is one flat colour in both codes
+        rgb = m.normal_rgb(out, conv).permute(0, 2, 3, 1)[~surface]
+        assert torch.allclose(rgb, torch.tensor([0.5, 0.5, 1.0]).expand_as(rgb))
+
+
+def test_mask_head_paints_no_surface():
+    torch.manual_seed(0)
+    model = m.MoGe2Normal.from_state_dict(dict(m.MoGe2Normal(**CONFIG).state_dict()), CONFIG)
+    assert model.mask_head is not None
+    torch.nn.init.zeros_(model.mask_head.output_blocks[4].weight)
+    torch.nn.init.constant_(model.mask_head.output_blocks[4].bias, -5.0)  # "no surface" everywhere
+    n = model.infer(torch.rand(1, 3, 56, 84), resolution_level=0, use_fp16=False)
+    assert torch.equal(n, torch.tensor(m.FACING).expand(1, 56, 84, 3))
+
+
+def test_old_file_without_mask_head_loads():
+    torch.manual_seed(0)
+    old = {k: v for k, v in CONFIG.items() if k != "mask_head"}
+    sd = {k: v for k, v in m.MoGe2Normal(**CONFIG).state_dict().items() if not k.startswith("mask_head.")}
+    model = m.MoGe2Normal.from_state_dict(sd, old)
+    assert model.mask_head is None
+    assert model.infer(torch.rand(1, 3, 56, 84), resolution_level=0, use_fp16=False).shape == (1, 56, 84, 3)
 
 
 if __name__ == "__main__":
