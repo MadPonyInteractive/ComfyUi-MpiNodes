@@ -1346,6 +1346,224 @@ class MpiImageColorSpaceChunked:
         return (out,)
 
 
+class MpiImageFromBatchView:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "batch_index": ("INT", {"default": 0, "min": 0, "max": 4096}),
+                "length": ("INT", {"default": 1, "min": 1, "max": 4096}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("image",)
+    CATEGORY = "MpiNodes/ImgOps"
+    DESCRIPTION = (
+        "Core 'Image From Batch' without the copy: the frames come out as a view of the input. "
+        "Core clones them, so cutting a decoded clip held a second whole clip in RAM. Nothing "
+        "after it may change the pixels in place (no core node does)."
+    )
+    FUNCTION = "doit"
+
+    def doit(self, image, batch_index, length):
+        batch_index = max(0, min(image.shape[0] - 1, batch_index))
+        return (image[batch_index:batch_index + length],)
+
+
+class MpiImageScalePadColorChunked:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "upscale_method": (["nearest-exact", "bilinear", "area", "bicubic", "lanczos"], {"default": "lanczos"}),
+                "width": ("INT", {"default": 1024, "min": 0, "max": 16384}),
+                "height": ("INT", {"default": 1024, "min": 0, "max": 16384}),
+                "crop": (["disabled", "center"], {"default": "disabled"}),
+                "pad_multiple": ("INT", {"default": 32, "min": 1, "max": 512, "tooltip": "Mirror-pad each side up to a multiple of this, as core Pad Image 'pad to multiple'. 1 = no pad."}),
+                "source": (COLOR_SPACES, {"default": "sRGB"}),
+                "destination": (COLOR_SPACES, {"default": "sRGB"}),
+                "chunk_frames": ("INT", {"default": 8, "min": 1, "max": 4096}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("image",)
+    CATEGORY = "MpiNodes/ImgOps"
+    DESCRIPTION = (
+        "Core 'Upscale Image' -> 'Pad Image' (pad to multiple, mirror) -> 'Convert Image Color Space', "
+        "a few frames at a time into ONE output. As three nodes each kept its own whole float32 clip "
+        "(three ~9 GB copies for 97 frames at 4K) through the rest of the graph. Same pixels: core's "
+        "nodes run on each chunk and all three work frame by frame."
+    )
+    FUNCTION = "doit"
+
+    def doit(self, image, upscale_method, width, height, crop, pad_multiple, source, destination, chunk_frames):
+        import nodes  # type: ignore
+        from comfy_extras.nodes_images import ImageColorSpace, PadImageNode  # type: ignore
+
+        def first(r):
+            return r.args[0] if hasattr(r, "args") else r[0]
+
+        def prep(frames):
+            out = nodes.ImageScale().upscale(frames, upscale_method, width, height, crop)[0]
+            out = first(PadImageNode.execute(out, {"padding_type": "pad to multiple", "multiple": pad_multiple}, {"padding_style": "mirror image"}))
+            return first(ImageColorSpace.execute(out, source, destination))
+
+        frames = image.shape[0]
+        if frames <= chunk_frames or color_space_needs_whole_batch(source, destination):
+            return (prep(image),)
+        head = prep(image[:chunk_frames])
+        out = torch.empty((frames,) + tuple(head.shape[1:]), dtype=head.dtype, device=head.device)
+        out[:chunk_frames] = head
+        del head
+        for start in range(chunk_frames, frames, chunk_frames):
+            out[start:start + chunk_frames] = prep(image[start:start + chunk_frames])
+        return (out,)
+
+
+def _color_chunks(image, convert_from, destination, chunk_frames):
+    """The clip a few frames at a time, each chunk converted from `convert_from` to `destination` by
+    core's own node ('none' = as is). Whole-batch tone-maps run on the whole clip, as core does."""
+    from comfy_extras.nodes_images import ImageColorSpace  # type: ignore
+
+    def convert(frames):
+        result = ImageColorSpace.execute(frames, convert_from, destination)
+        return result.args[0] if hasattr(result, "args") else result[0]
+
+    if convert_from != "none" and color_space_needs_whole_batch(convert_from, destination):
+        yield convert(image)
+        return
+    for start in range(0, image.shape[0], chunk_frames):
+        chunk = image[start:start + chunk_frames]
+        yield chunk if convert_from == "none" else convert(chunk)
+
+
+class _ChunkedFrames:
+    """Stands in for the images tensor of a core VideoComponents. Core's writer reads `shape` and walks
+    the frames once, in order; each chunk is converted only when the writer reaches it."""
+
+    def __init__(self, image, chunks):
+        self.shape = image.shape
+        self._chunks = chunks
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __iter__(self):
+        for chunk in self._chunks():
+            yield from chunk
+
+
+SAVE_HIDDEN = {"prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"}
+CONVERT_FROM = ["none"] + COLOR_SPACES
+
+
+class MpiSaveVideoChunked:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "fps": ("FLOAT", {"default": 30.0, "min": 1.0, "max": 120.0, "step": 1.0}),
+                "filename_prefix": ("STRING", {"default": "video/ComfyUI"}),
+                "convert_from": (CONVERT_FROM, {"default": "none", "tooltip": "Colour space of the input pixels, converted to color_space a chunk at a time. 'none' writes the pixels as they are."}),
+                "color_space": (["sRGB", "HDR", "HDR PQ"], {"default": "sRGB", "tooltip": "The video's colour space, as core Create Video. HDR = BT.2020 HLG."}),
+                "bit_depth": (["auto", "8", "10"], {"default": "auto", "tooltip": "Auto = 10-bit for HDR, 8-bit for sRGB, as core Create Video."}),
+                "chroma_subsampling": (["auto", "444", "422", "420"], {"default": "auto"}),
+                "format": (["auto", "mp4", "mkv", "webm", "mov"], {"default": "auto", "tooltip": "Auto = MOV for ProRes, WebM for AV1, MP4 otherwise, as core Save Video."}),
+                "codec": (["auto", "h264", "av1", "prores"], {"default": "auto"}),
+                "chunk_frames": ("INT", {"default": 8, "min": 1, "max": 4096, "tooltip": "Frames converted at a time."}),
+            },
+            "optional": {"audio": ("AUDIO",)},
+            "hidden": SAVE_HIDDEN,
+        }
+
+    RETURN_TYPES = ()
+    OUTPUT_NODE = True
+    CATEGORY = "MpiNodes/ImgOps"
+    DESCRIPTION = (
+        "Core 'Create Video' + 'Save Video' in one, with the colour conversion done a few frames at a "
+        "time as core's own writer reaches them. Converting first and saving after held a second "
+        "whole float32 clip in RAM (~10 GB for 97 frames at 4K). Same encoder, same settings, same "
+        "pixels."
+    )
+    FUNCTION = "doit"
+
+    def doit(self, images, fps, filename_prefix, convert_from, color_space, bit_depth, chroma_subsampling,
+             format, codec, chunk_frames, audio=None, prompt=None, extra_pnginfo=None):
+        from fractions import Fraction
+        import folder_paths  # type: ignore
+        from comfy.cli_args import args  # type: ignore
+        from comfy_api.latest import InputImpl, Types  # type: ignore
+
+        depth = (10 if color_space in ("HDR", "HDR PQ") else 8) if bit_depth == "auto" else int(bit_depth)
+        frames = _ChunkedFrames(images, lambda: _color_chunks(images, convert_from, color_space, chunk_frames))
+        video = InputImpl.VideoFromComponents(
+            Types.VideoComponents(images=frames, audio=audio, frame_rate=Fraction(fps)),
+            bit_depth=depth,
+            color_space=color_space,
+            chroma_subsampling=chroma_subsampling if chroma_subsampling != "auto" else None,
+        )
+        if format == "auto":
+            format = {"av1": "webm", "prores": "mov"}.get(codec, "mp4")
+        full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
+            filename_prefix, folder_paths.get_output_directory(), images.shape[2], images.shape[1])
+        metadata = None
+        if not args.disable_metadata:
+            metadata = dict(extra_pnginfo or {})
+            if prompt is not None:
+                metadata["prompt"] = prompt
+            metadata = metadata or None
+        file = f"{filename}_{counter:05}_.{Types.VideoContainer.get_extension(format)}"
+        video.save_to(os.path.join(full_output_folder, file), format=Types.VideoContainer(format),
+                      codec=Types.VideoCodec(codec), metadata=metadata)
+        return {"ui": {"images": [{"filename": file, "subfolder": subfolder, "type": "output"}], "animated": (True,)}, "result": ()}
+
+
+class MpiSaveExrChunked:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "filename_prefix": ("STRING", {"default": "ComfyUI"}),
+                "convert_from": (CONVERT_FROM, {"default": "none", "tooltip": "Colour space of the input pixels, converted to color_space a chunk at a time. 'none' writes them as they are."}),
+                "color_space": (["linear ACEScg", "linear", "sRGB", "HDR"], {"default": "linear ACEScg", "tooltip": "What the pixels are when saved, as core Save Image (Advanced)'s input_color_space."}),
+                "bit_depth": (["16-bit float", "32-bit float"], {"default": "16-bit float"}),
+                "chunk_frames": ("INT", {"default": 8, "min": 1, "max": 4096, "tooltip": "Frames converted and written at a time."}),
+            },
+            "hidden": SAVE_HIDDEN,
+        }
+
+    RETURN_TYPES = ()
+    OUTPUT_NODE = True
+    CATEGORY = "MpiNodes/ImgOps"
+    DESCRIPTION = (
+        "One EXR per frame, through core 'Save Image (Advanced)' a chunk at a time, with the colour "
+        "conversion done per chunk. Converting first held a second whole float32 clip in RAM. Same "
+        "files, same names (the numbering runs on across chunks)."
+    )
+    FUNCTION = "doit"
+
+    def doit(self, images, filename_prefix, convert_from, color_space, bit_depth, chunk_frames,
+             prompt=None, extra_pnginfo=None):
+        import types
+        from comfy_extras.nodes_images import SaveImageAdvanced  # type: ignore
+
+        saver = type("MpiExrChunkSaver", (SaveImageAdvanced,), {})
+        saver.hidden = types.SimpleNamespace(prompt=prompt, extra_pnginfo=extra_pnginfo)
+        fmt = {"format": "exr", "bit_depth": bit_depth, "input_color_space": color_space}
+        results = []
+        for chunk in _color_chunks(images, convert_from, color_space, chunk_frames):
+            out = saver.execute(chunk, filename_prefix, fmt)
+            ui = out.ui if isinstance(out.ui, dict) else out.ui.as_dict()
+            results += ui["images"]
+        return {"ui": {"images": results}, "result": ()}
+
+
 if __name__ == "__main__":
     # square_bbox_from_mask: tight box -> centered square, clamped to image
     m = torch.zeros((100, 200))

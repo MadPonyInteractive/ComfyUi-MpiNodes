@@ -42,6 +42,10 @@ from .img import (
     MpiInpaintHeal,
     MpiImageSplice,
     MpiImageColorSpaceChunked,
+    MpiImageFromBatchView,
+    MpiImageScalePadColorChunked,
+    MpiSaveVideoChunked,
+    MpiSaveExrChunked,
 )
 from .text_list_replace import MpiTextListReplace
 from .text_list_join import MpiTextListJoin
@@ -258,6 +262,10 @@ NODE_CLASS_MAPPINGS = {
     "MpiCrop": MpiCrop,
     "MpiImageSplice": MpiImageSplice,
     "MpiImageColorSpaceChunked": MpiImageColorSpaceChunked,
+    "MpiImageFromBatchView": MpiImageFromBatchView,
+    "MpiImageScalePadColorChunked": MpiImageScalePadColorChunked,
+    "MpiSaveVideoChunked": MpiSaveVideoChunked,
+    "MpiSaveExrChunked": MpiSaveExrChunked,
     "MpiMaskSquareBbox": MpiMaskSquareBbox,
     "MpiMaskBbox": MpiMaskBbox,
     "MpiMaskFillHoles": MpiMaskFillHoles,
@@ -420,6 +428,10 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MpiCrop": "Mpi Crop",
     "MpiImageSplice": "Mpi Image Splice",
     "MpiImageColorSpaceChunked": "Mpi Image Color Space (Chunked)",
+    "MpiImageFromBatchView": "Mpi Image From Batch (View)",
+    "MpiImageScalePadColorChunked": "Mpi Image Scale Pad Color (Chunked)",
+    "MpiSaveVideoChunked": "Mpi Save Video (Chunked)",
+    "MpiSaveExrChunked": "Mpi Save EXR (Chunked)",
     "MpiMaskSquareBbox": "Mpi Mask Square Bbox",
     "MpiMaskBbox": "Mpi Mask Bbox",
     "MpiMaskFillHoles": "Mpi Mask Fill Holes",
