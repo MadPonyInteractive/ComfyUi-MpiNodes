@@ -123,6 +123,7 @@ from .flux3_prune import MpiFlux3PruneRefs
 from .qwen21_prune import MpiQwen21PruneRefs
 from .ph3 import MpiPH3ImageConditioning, MpiPH3Sigmas, MpiPH3UpsamplerImages
 from .vram import MpiClearVram, MpiClearVramEnd
+from .decode_save import MpiDecodeSaveVideo
 from .sampler import MpiChainedWindowSampler, MpiStepWindowedSampler, MpiWindowedSampler
 from .video import MpiAudioRange, MpiAudioSplice, MpiHasAudio, MpiSaveVideo, MpiLoadVideo, MpiLoadAudio, MpiLoadVideoUpload, MpiLoadAudioUpload
 from .latent import MpiSaveLatent, MpiLoadLatent, MpiStageLatents, MpiLatentUpscale, MpiH3WindowJoin
@@ -332,6 +333,7 @@ NODE_CLASS_MAPPINGS = {
     "MpiAudioSplice": MpiAudioSplice,
     "MpiHasAudio": MpiHasAudio,
     "MpiSaveVideo": MpiSaveVideo,
+    "MpiDecodeSaveVideo": MpiDecodeSaveVideo,
     "MpiLoadVideo": MpiLoadVideo,
     "MpiLoadAudio": MpiLoadAudio,
     "MpiLoadVideoUpload": MpiLoadVideoUpload,
@@ -500,6 +502,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MpiAudioSplice": "Mpi Audio Splice",
     "MpiHasAudio": "Mpi Has Audio",
     "MpiSaveVideo": "Mpi Save Video",
+    "MpiDecodeSaveVideo": "Mpi VAE Decode + Save Video (Streaming)",
     "MpiLoadVideo": "Mpi Load Video",
     "MpiLoadAudio": "Mpi Load Audio",
     "MpiLoadVideoUpload": "Mpi Load Video Upload",
