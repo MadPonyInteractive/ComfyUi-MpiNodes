@@ -128,7 +128,7 @@ def _probe_video_meta(ffmpeg, path):
     return w, h, fps
 
 
-def _decode_cmd(ffmpeg, path, force_rate=0.0):
+def _decode_cmd(ffmpeg, path, force_rate=0.0, size=None):
     """The rawvideo decode command, with force_rate resampling inside the single
     pass we already make.
 
@@ -144,12 +144,17 @@ def _decode_cmd(ffmpeg, path, force_rate=0.0):
     four passes, measured on a MiniMax H3 clip; with these flags +0.3 / +0.1 / +0.5 %.
     """
     cmd = [ffmpeg, "-i", path]
+    vf = []
     if force_rate and force_rate > 0:
-        cmd += ["-vf", f"fps={force_rate:g}"]
+        vf.append(f"fps={force_rate:g}")
+    if size:  # (w, h): a smaller copy, area-averaged (_small_size, MPI-1829)
+        vf.append(f"scale={int(size[0])}:{int(size[1])}:flags=area+accurate_rnd+full_chroma_int")
+    if vf:
+        cmd += ["-vf", ",".join(vf)]
     return cmd + ["-sws_flags", "accurate_rnd+full_chroma_int", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
 
 
-def _decode_frames(ffmpeg, path, w, h, force_rate=0.0):
+def _decode_frames(ffmpeg, path, w, h, force_rate=0.0, size=None):
     """Decode all frames to an IMAGE tensor [N, H, W, 3] in 0..1 via a raw
     rgb24 pipe. One ffmpeg pass, no intermediate files, no preview.
 
@@ -164,11 +169,13 @@ def _decode_frames(ffmpeg, path, w, h, force_rate=0.0):
     import torch  # type: ignore
     import numpy as np  # type: ignore
 
+    if size:  # decoded at this (w, h) instead of the file's
+        w, h = int(size[0]), int(size[1])
     frame_bytes = w * h * 3
     chunk_frames = 8
     chunks = []
     with tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen(_decode_cmd(ffmpeg, path, force_rate), stdout=subprocess.PIPE, stderr=err)
+        proc = subprocess.Popen(_decode_cmd(ffmpeg, path, force_rate, size), stdout=subprocess.PIPE, stderr=err)
         eof = False
         while not eof:
             buf = bytearray(frame_bytes * chunk_frames)
@@ -198,6 +205,14 @@ def _decode_frames(ffmpeg, path, w, h, force_rate=0.0):
         i += k
         chunks[j] = buf = src = None
     return out, n
+
+
+def _small_size(w, h, max_side):
+    """(w, h) scaled so the long side is at most max_side, or None when it already is (or max_side is 0)."""
+    if not max_side or max(w, h) <= max_side:
+        return None
+    k = max_side / max(w, h)
+    return max(1, round(w * k)), max(1, round(h * k))
 
 
 def _silent_audio():
@@ -296,11 +311,21 @@ class MpiLoadVideo:
                         "tooltip": "Resample the video to this frame rate while decoding. 0 = keep the source rate. ffmpeg drops/duplicates frames inside the pass that already happens, so it costs nothing and needs no interpolation model. fps, frame_count and duration are all reported at the forced rate.",
                     },
                 ),
+                "max_side": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 16384,
+                        "step": 1,
+                        "tooltip": "Decode a smaller copy whose long side is at most this (0 = full size). width and height still report the FILE's size, and path hands the file on, so nodes that need the full-size frames (Mpi Face Track Crop Video / Paste Video) read them from it a few at a time. Detection and tracking on the small copy keep a 4K clip's RAM at the 1080p level (Cubric Studio MPI-1829).",
+                    },
+                ),
             },
         }
 
-    # `loaded` is appended LAST so saved links keep their slots.
-    RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT", "INT", "FLOAT", "INT", "INT", "BOOLEAN", "BOOLEAN")
+    # `loaded`, then `path`, are appended LAST so saved links keep their slots.
+    RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT", "INT", "FLOAT", "INT", "INT", "BOOLEAN", "BOOLEAN", "STRING")
     RETURN_NAMES = (
         "images",
         "audio",
@@ -311,6 +336,7 @@ class MpiLoadVideo:
         "height",
         "has_audio",
         "loaded",
+        "path",
     )
     CATEGORY = "MpiNodes/Video"
     DESCRIPTION = (
@@ -326,6 +352,8 @@ class MpiLoadVideo:
         "force_rate resamples the video to "
         "that frame rate during the same decode pass (0 = keep the source rate); "
         "fps, frame_count and duration are then all reported at the forced rate. "
+        "max_side decodes a smaller copy (width/height stay the file's); path is the "
+        "file's absolute path. "
         "The path must resolve inside ComfyUI's input/, output/ or temp/ folders."
     )
     FUNCTION = "load"
@@ -336,11 +364,11 @@ class MpiLoadVideo:
 
         if block_if_empty:
             b = ExecutionBlocker(None)
-            return (b, b, 0.0, 0, 0.0, 0, 0, False, False)
+            return (b, b, 0.0, 0, 0.0, 0, 0, False, False, b)
         image = torch.zeros((1, 1, 1, 3), dtype=torch.float32)
-        return (image, _silent_audio(), 0.0, 0, 0.0, 0, 0, False, False)
+        return (image, _silent_audio(), 0.0, 0, 0.0, 0, 0, False, False, "")
 
-    def load(self, string, block_if_empty=True, force_rate=0.0):
+    def load(self, string, block_if_empty=True, force_rate=0.0, max_side=0):
         path = resolve_input_file(string)
         ffmpeg = find_ffmpeg()
         if not path or not os.path.isfile(path) or not ffmpeg:
@@ -351,7 +379,7 @@ class MpiLoadVideo:
             return self._empty(block_if_empty)
 
         rate = float(force_rate or 0.0)
-        images, n = _decode_frames(ffmpeg, path, w, h, rate)
+        images, n = _decode_frames(ffmpeg, path, w, h, rate, _small_size(w, h, max_side))
         if rate > 0:
             fps = rate  # report the rate the frames actually came out at
         audio = _pad_to_picture(_load_audio(ffmpeg, path), n, fps)
@@ -359,7 +387,7 @@ class MpiLoadVideo:
         # A soundless clip still hands down the silent sentinel: a None here is
         # turned into an ExecutionBlocker by MpiUnpacker and silently blocks
         # every node after it (MPI-1571). has_audio stays False.
-        return (images, audio or _silent_audio(), fps, n, duration, w, h, audio is not None, True)
+        return (images, audio or _silent_audio(), fps, n, duration, w, h, audio is not None, True, os.path.abspath(path))
 
 
 class MpiLoadVideoUpload(MpiLoadVideo):
@@ -378,7 +406,9 @@ class MpiLoadVideoUpload(MpiLoadVideo):
             ),
             "block_if_empty": types["required"]["block_if_empty"],
         }
+        max_side = types["optional"].pop("max_side")
         types["optional"]["string"] = PICKER_STRING_INPUT
+        types["optional"]["max_side"] = max_side  # last: saved graphs keep `string` in its widget slot
         return types
 
     SEARCH_ALIASES = ["load video", "upload video", "open video", "video loader"]
@@ -398,12 +428,12 @@ class MpiLoadVideoUpload(MpiLoadVideo):
         # blocks at run time instead of failing validation.
         return True
 
-    def load(self, video=None, block_if_empty=True, force_rate=0.0, string=""):
+    def load(self, video=None, block_if_empty=True, force_rate=0.0, string="", max_side=0):
         # A name that is not a readable video returns fast, so trying the
         # string before the picker costs nothing unless the string loads.
         for name in picked_names(video, string):
-            result = super().load(name, block_if_empty, force_rate)
-            if result[-1]:
+            result = super().load(name, block_if_empty, force_rate, max_side)
+            if result[8]:  # loaded
                 return result
         return self._empty(block_if_empty)
 
@@ -582,7 +612,7 @@ class MpiSaveVideo:
             )
 
         h, w = images.shape[1], images.shape[2]
-        frames = images[..., :3].clamp(0.0, 1.0).mul(255.0).round().to("cpu", torch.uint8).contiguous()
+        frames = _frames_uint8(images, torch)
         if alpha is not None:
             frames = _rgba_from_matte(frames, alpha, torch)
 
@@ -685,6 +715,18 @@ class MpiSaveVideo:
         }
 
 
+def _frames_uint8(images, torch, chunk=8):
+    """IMAGE [N, H, W, C] in 0..1 -> uint8 RGB [N, H, W, 3] on the CPU, `chunk` frames at a time.
+    The whole-batch clamp().mul().round() held two float32 copies of the clip at once: +25 GB for 136 frames of
+    3780x2160, on top of the clip itself, which ran a Pod out of RAM (Video Detailer, Cubric Studio MPI-1829).
+    Same bytes out; the overhead is now `chunk` frames."""
+    n, h, w = images.shape[0], images.shape[1], images.shape[2]
+    out = torch.empty((n, h, w, 3), dtype=torch.uint8)
+    for i in range(0, n, chunk):
+        out[i:i + chunk] = images[i:i + chunk, ..., :3].clamp(0.0, 1.0).mul(255.0).round().to("cpu", torch.uint8)
+    return out
+
+
 def _rgba_from_matte(frames, alpha, torch):
     """uint8 RGB frames (N,H,W,3) + a MASK (N|1,h,w) -> uint8 RGBA (N,H,W,4), the matte as soft alpha.
 
@@ -697,11 +739,13 @@ def _rgba_from_matte(frames, alpha, torch):
     m = alpha if alpha.dim() == 3 else alpha.reshape(-1, alpha.shape[-2], alpha.shape[-1])
     if m.shape[0] not in (1, n):
         raise ValueError(f"[MpiSaveVideo] alpha has {m.shape[0]} masks for {n} frames (need {n} or 1)")
-    m = m.to("cpu", torch.float32)
-    if m.shape[1] != h or m.shape[2] != w:
-        m = torch.nn.functional.interpolate(m.unsqueeze(1), size=(h, w), mode="bilinear",
-                                            align_corners=False).squeeze(1)
-    a = m.clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8)
+    a = torch.empty((m.shape[0], h, w), dtype=torch.uint8)
+    for i in range(0, m.shape[0], 8):  # 8 masks at a time, as _frames_uint8 (MPI-1829)
+        c = m[i:i + 8].to("cpu", torch.float32)
+        if c.shape[1] != h or c.shape[2] != w:
+            c = torch.nn.functional.interpolate(c.unsqueeze(1), size=(h, w), mode="bilinear",
+                                                align_corners=False).squeeze(1)
+        a[i:i + 8] = c.clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8)
     if a.shape[0] == 1 and n > 1:
         a = a.expand(n, h, w)
     rgb = frames * (a > 0).unsqueeze(-1).to(torch.uint8)

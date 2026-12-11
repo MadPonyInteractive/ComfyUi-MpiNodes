@@ -132,6 +132,7 @@ from .scene import MpiPanoDepth, MpiLiftDepth, MpiMeasurePicture, MpiWrapPad, Mp
 from .grade import MpiGradeMatch, MpiGradeBack
 from .lipsync import MpiFaceTrackCrop, MpiFaceTrackPaste, MpiAudioMatchLoudness
 from .region import MpiRegionTrack
+from .face_video import MpiFaceTrackCropVideo, MpiFaceTrackPasteVideo
 from .detailer import (
     NODE_CLASS_MAPPINGS as DETAILER_CLASS_MAPPINGS,
     NODE_DISPLAY_NAME_MAPPINGS as DETAILER_DISPLAY_NAME_MAPPINGS,
@@ -354,6 +355,8 @@ NODE_CLASS_MAPPINGS = {
     "MpiGradeBack": MpiGradeBack,
     "MpiFaceTrackCrop": MpiFaceTrackCrop,
     "MpiFaceTrackPaste": MpiFaceTrackPaste,
+    "MpiFaceTrackCropVideo": MpiFaceTrackCropVideo,
+    "MpiFaceTrackPasteVideo": MpiFaceTrackPasteVideo,
     "MpiAudioMatchLoudness": MpiAudioMatchLoudness,
     "MpiRegionTrack": MpiRegionTrack,
     # TESTS
@@ -520,6 +523,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MpiGradeBack": "Mpi Grade Back",
     "MpiFaceTrackCrop": "Mpi Face Track Crop",
     "MpiFaceTrackPaste": "Mpi Face Track Paste",
+    "MpiFaceTrackCropVideo": "Mpi Face Track Crop Video",
+    "MpiFaceTrackPasteVideo": "Mpi Face Track Paste Video",
     "MpiAudioMatchLoudness": "Mpi Audio Match Loudness",
     "MpiRegionTrack": "Mpi Region Track",
 }

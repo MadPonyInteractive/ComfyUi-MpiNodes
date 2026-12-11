@@ -304,6 +304,28 @@ def region_track(masks, clicks, min_area=300, max_jump=120, smooth=5, images=Non
     return square, picked, report
 
 
+def region_track_scaled(masks, clicks, min_area=300, max_jump=120, smooth=5, images=None, side=0, width=0, height=0):
+    """region_track on masks (and images) that are a smaller copy of a width x height clip, with everything the user
+    and the app see in the clip's own pixels: the clicks, side, min_area and max_jump come in at width x height and
+    the report goes out at it. The square and picked masks stay at the small size: MpiFaceTrackCrop Video scales
+    them up. Detection on a 4K clip held ~25 GB of full-size frames and masks through a whole render (MPI-1829).
+    width/height 0, or the masks' own size = region_track as it is."""
+    m = masks if masks.dim() == 3 else masks.unsqueeze(0)
+    mh, mw = int(m.shape[1]), int(m.shape[2])
+    if width <= 0 or height <= 0 or (width == mw and height == mh):
+        return region_track(masks, clicks, min_area, max_jump, smooth, images, side)
+    kx, ky = mw / width, mh / height
+    if isinstance(clicks, str):
+        clicks = json.loads(clicks) if clicks.strip() else []
+    small = [{**c, "x": float(c["x"]) * kx, "y": float(c["y"]) * ky} for c in clicks]
+    square, picked, report = region_track(
+        masks, small, max(1, round(min_area * kx * ky)), max(8, round(max_jump * kx)), smooth, images,
+        round(side * kx) if side > 0 else 0)
+    report = {**report, "side": int(round(report["side"] / kx)), "frames": [
+        {**f, "x": round(f["x"] / kx, 1), "y": round(f["y"] / ky, 1)} for f in report["frames"]]}
+    return square, picked, report
+
+
 class MpiRegionTrack:
     @classmethod
     def INPUT_TYPES(cls):
@@ -318,6 +340,8 @@ class MpiRegionTrack:
             "optional": {
                 "images": ("IMAGE", {"tooltip": "The clip's frames. With them, a frame where the detection finds nothing near follows the pixels from the frame before (like DaVinci's tracker), until the thing is hidden or gone. Without them, such a frame slides or holds as before."}),
                 "side": ("INT", {"default": 0, "min": 0, "max": 8192, "tooltip": "The square's side in px. 0 = measured from the detections. Give the whole clip's side when tracking a piece of it, so every piece gets one size and a piece with no detection still has one."}),
+                "width": ("INT", {"default": 0, "min": 0, "max": 16384, "tooltip": "The clip's own width when masks/images are a smaller copy (Mpi Load Video max_side): clicks, side, min_area, max_jump and the report are then in the clip's pixels, the masks out stay small. 0 = the masks' size."}),
+                "height": ("INT", {"default": 0, "min": 0, "max": 16384, "tooltip": "The clip's own height, with width."}),
             },
         }
 
@@ -332,6 +356,6 @@ class MpiRegionTrack:
     )
     FUNCTION = "doit"
 
-    def doit(self, masks, clicks, min_area, max_jump, smooth, images=None, side=0):
-        square, picked, report = region_track(masks, clicks, min_area, max_jump, smooth, images, side)
+    def doit(self, masks, clicks, min_area, max_jump, smooth, images=None, side=0, width=0, height=0):
+        square, picked, report = region_track_scaled(masks, clicks, min_area, max_jump, smooth, images, side, width, height)
         return square, picked, json.dumps(report)

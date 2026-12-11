@@ -114,8 +114,42 @@ def _lips_of_objects(objs, box):
     return out
 
 
+def _resample(m, x0, y0, sw, sh, size):
+    """The (sw x sh) box at (x0, y0) of a 2-D float mask, in its pixels (fractions allowed), as size x size, bilinear."""
+    j = (torch.arange(size, dtype=torch.float32) + 0.5) / size
+    gx = 2 * (x0 + j * sw) / m.shape[1] - 1
+    gy = 2 * (y0 + j * sh) / m.shape[0] - 1
+    grid = torch.stack(torch.meshgrid(gy, gx, indexing="ij")[::-1], -1)[None]
+    return F.grid_sample(m[None, None], grid, mode="bilinear", padding_mode="zeros", align_corners=False)[0, 0]
+
+
+def _small_square_masks(face, lips, has_face, cut, x0, y0, sw, sh, grow, hard_cut, lips_grow, size):
+    """track_crop's mask and lips mask for one frame when the masks are a smaller copy of the clip: the square
+    (x0, y0, sw, sh) is in the masks' pixels and may fall between them, so it is resampled, not sliced. Grown only
+    around the square, as the full-size path grows only inside it."""
+    if not has_face:
+        return torch.zeros(size, size), torch.zeros(size, size)
+    h, w = face.shape
+    pad = max(grow, lips_grow) + 2
+    rx0, ry0 = max(0, int(np.floor(x0)) - pad), max(0, int(np.floor(y0)) - pad)
+    rx1, ry1 = min(w, int(np.ceil(x0 + sw)) + pad), min(h, int(np.ceil(y0 + sh)) + pad)
+    fm = face.clone()
+    fm[:int(cut)] = False
+    if _box(lips):
+        fm |= lips
+    m = _dilate(fm[ry0:ry1, rx0:rx1].float(), grow)
+    if hard_cut:
+        m[:max(0, int(round(cut - ry0 - grow / 2)))] = 0
+    lc = lips[ry0:ry1, rx0:rx1].float()
+    if bool(lc.any()):
+        lc = _dilate(lc, lips_grow)
+    m = _resample(m, x0 - rx0, y0 - ry0, sw, sh, size)
+    lc = _resample(lc, x0 - rx0, y0 - ry0, sw, sh, size)
+    return (m > 0.5).float(), (lc > 0.5).float()
+
+
 def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.9, top_cut=0.35, hard_cut=False,
-               mouth_objects=None):
+               mouth_objects=None, frames=None, src_size=None):
     """Per frame: a square around the face (box smoothed over 7 frames so the crop does not shake), scaled to
     size x size, and the lower-face mask in the same space.
 
@@ -135,9 +169,22 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
     terms, from the frames that have lips; with no lips anywhere the cut sits half way down the face.
     Frames with no face get an empty mask and an interpolated crop.
     Also returned: the lips-free mask, 1 everywhere but 0 over the lips grown by 40 px at 512 (scaled with size),
-    for source frames used as LTXVAddGuide keyframes: they hold the head and jaw, the lips stay free."""
-    img = images[..., :3].float().cpu()
-    n, h, w, _ = img.shape
+    for source frames used as LTXVAddGuide keyframes: they hold the head and jaw, the lips stay free.
+    frames (with src_size = (W, H)): the full-size frames come from here, an iterable of [k, H, W, 3] float chunks in
+    order (a decoder reading the file a few frames at a time), and images/masks may be a SMALLER copy of the clip: the
+    face is found on the masks at their own size, the squares are placed in the full frame's pixels, and only each
+    square is cut from the full-size frames. A 4K clip held whole was 12.4 GB and ran a Pod out of RAM (MPI-1829)."""
+    if frames is None:
+        img = images[..., :3].float().cpu()
+        n, h, w, _ = img.shape
+        W, H = w, h
+        frames = (img[i:i + 8] for i in range(0, n, 8))
+    else:
+        fm0 = face_mask if face_mask.dim() == 3 else face_mask.unsqueeze(0)
+        n, h, w = int(fm0.shape[0]), int(fm0.shape[1]), int(fm0.shape[2])
+        W, H = int(src_size[0]), int(src_size[1])
+    kx, ky = W / w, H / h
+    same = W == w and H == h
     face = _masks(face_mask, n, h, w)
     mouth = _masks(mouth_mask, n, h, w) if mouth_mask is not None else torch.zeros_like(face)
 
@@ -187,23 +234,43 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
         lt = _box(lips_of[i])[1] if _box(lips_of[i]) else (y0 + y1) / 2
         cuts.append(lt - top_cut * (lt - y0))
     cut_sm = _smooth(np.interp(range(n), idx, cuts)[:, None])[:, 0]
+    if not same:  # the squares are placed in the full frame's pixels; the masks stay at their own size
+        sm = sm * np.array([kx, ky, kx, ky])
     fw, fh = sm[:, 2] - sm[:, 0], sm[:, 3] - sm[:, 1]
     fs = np.maximum(fw, fh)
     if zoom:
-        sides = np.clip(np.round(fs * scale), 96, min(w, h)).astype(int)
+        sides = np.clip(np.round(fs * scale), 96, min(W, H)).astype(int)
         growf = np.maximum(6, 0.12 * fs).astype(int)
     else:
-        sides = np.full(n, int(min(fs.max() * scale, w, h)))
+        sides = np.full(n, int(min(fs.max() * scale, W, H)))
         growf = np.full(n, max(6, int(0.12 * np.median(fs))))
     cx, cy = (sm[:, 0] + sm[:, 2]) / 2, (sm[:, 1] + sm[:, 3]) / 2 + 0.08 * fh
-    ox = np.clip(np.round(cx - sides / 2), 0, w - sides).astype(int)
-    oy = np.clip(np.round(cy - sides / 2), 0, h - sides).astype(int)
+    ox = np.clip(np.round(cx - sides / 2), 0, W - sides).astype(int)
+    oy = np.clip(np.round(cy - sides / 2), 0, H - sides).astype(int)
 
     crops, masks, lipc = [], [], []
+    for chunk in frames:
+        for f in chunk[..., :3].float().cpu():
+            i = len(crops)
+            if i >= n:
+                break
+            s, x, y = int(sides[i]), int(ox[i]), int(oy[i])
+            c = f[y:y + s, x:x + s].movedim(-1, 0)[None]
+            crops.append(F.interpolate(c, size=(size, size), mode="bicubic", align_corners=False,
+                                       antialias=True)[0].movedim(0, -1))
+        if len(crops) >= n:
+            break
+    if len(crops) < n:
+        raise ValueError(f"MpiFaceTrackCrop: the video has {len(crops)} frames, the masks {n}")
     for i in range(n):
         s, x, y = int(sides[i]), int(ox[i]), int(oy[i])
-        c = img[i, y:y + s, x:x + s].movedim(-1, 0)[None]
-        crops.append(F.interpolate(c, size=(size, size), mode="bicubic", align_corners=False, antialias=True)[0].movedim(0, -1))
+        if not same:
+            m, lc = _small_square_masks(face[i], lips_of.get(i), fb[i] is not None, cut_sm[i], x / kx, y / ky,
+                                        s / kx, s / ky, max(1, round(growf[i] / kx)), hard_cut,
+                                        max(1, round(_LIPS_FREE_GROW * s / 512 / kx)), size)
+            lipc.append(lc)
+            masks.append(m)
+            continue
         m = torch.zeros(s, s)
         lc = torch.zeros(s, s)
         if fb[i] is not None:
@@ -224,7 +291,7 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
         m = F.interpolate(m[None, None], size=(size, size), mode="nearest")[0, 0]
         lipc.append(F.interpolate(lc[None, None], size=(size, size), mode="nearest")[0, 0])
         masks.append((m > 0.5).float())
-    info = {"src_w": w, "src_h": h, "size": size, "frames": n,
+    info = {"src_w": W, "src_h": H, "size": size, "frames": n,
             "origins": np.stack([ox, oy], 1).tolist(), "sides": sides.tolist()}
     lips_free = 1.0 - (torch.stack(lipc) > 0.5).float()
     return torch.stack(crops).clamp_(0.0, 1.0), torch.stack(masks), info, lips_free
@@ -343,52 +410,71 @@ def track_paste(images, generated, mask, info, color_match=True, keep_light=Fals
     and hair the render redrew differently.
     Frame counts may differ (a video model rounds its length): the shortest wins."""
     src = images[..., :3].float().cpu()
-    gen = generated[..., :3].float().cpu()
-    mk = (mask if mask.dim() == 3 else mask.unsqueeze(0)).float().cpu()
-    sides, org = info["sides"], info["origins"]
-    n = min(src.shape[0], gen.shape[0], mk.shape[0] if mk.shape[0] > 1 else gen.shape[0], len(sides))
+    p = Paster(generated, mask, info, src.shape[0], color_match, keep_light, lock, feather_div,
+               lambda i: src[i:i + 1])
+    out = src[:p.n].clone()
+    for i in range(p.n):
+        p.paste(i, out[i])
+    return out.clamp_(0.0, 1.0)
 
-    gcs, mbs = [], []
-    for i in range(n):
-        s = int(sides[i])
-        gcs.append(F.interpolate(gen[i].movedim(-1, 0)[None], size=(s, s), mode="bicubic", align_corners=False,
-                                 antialias=True)[0].movedim(0, -1).clamp(0, 1))
-        mi = mk[min(i, mk.shape[0] - 1)]
-        mbs.append(F.interpolate(mi[None, None], size=(s, s), mode="bilinear", align_corners=False)[0, 0] > 0.5)
-    on = [bool(m.any()) for m in mbs]
 
-    grade = None
-    if color_match and not keep_light and any(on):
-        big = max(sides[i] for i in range(n) if on[i])
-        ref = [i for i in range(n) if on[i] and sides[i] >= big / 2][:_GRADE_FRAMES]
-        st = []
-        for i in ref:
-            x, y, s = org[i][0], org[i][1], int(sides[i])
-            a = rgb_to_lab(gcs[i])[mbs[i]]
-            b = rgb_to_lab(src[i, y:y + s, x:x + s])[mbs[i]]
-            st.append(torch.stack([a.mean(0), a.std(0), b.mean(0), b.std(0)]))
-        mg, sg, ms, ss = torch.stack(st).mean(0)
-        grade = (mg, (ss / sg.clamp_min(1e-3)).clamp(0.8, 1.25), ms)
+class Paster:
+    """track_paste one frame at a time, so a node can paste a clip read from its file a chunk at a time and never
+    hold it whole (MPI-1829). source(i) -> frame i, [1, H, W, 3] float: only read for the colour match's few
+    reference frames, before any frame is pasted. paste(i, frame) works on frame [H, W, 3] in place."""
 
-    out = src[:n].clone()
-    for i in range(n):
-        if not on[i]:
-            continue
-        x, y, s = org[i][0], org[i][1], int(sides[i])
-        gi = gcs[i]
-        if grade is not None:
-            mg, k, ms = grade
+    def __init__(self, generated, mask, info, n_src, color_match=True, keep_light=False, lock=False, feather_div=80,
+                 source=None):
+        self.gen = generated[..., :3].float().cpu()
+        self.mk = (mask if mask.dim() == 3 else mask.unsqueeze(0)).float().cpu()
+        self.sides, self.org = info["sides"], info["origins"]
+        self.keep_light, self.lock, self.feather_div = keep_light, lock, feather_div
+        mk_n = self.mk.shape[0] if self.mk.shape[0] > 1 else self.gen.shape[0]
+        self.n = n = min(n_src, self.gen.shape[0], mk_n, len(self.sides))
+        self.on = [bool(self._mb(i).any()) for i in range(n)]
+        self.grade = None
+        if color_match and not keep_light and any(self.on):
+            sides, org = self.sides, self.org
+            big = max(sides[i] for i in range(n) if self.on[i])
+            ref = [i for i in range(n) if self.on[i] and sides[i] >= big / 2][:_GRADE_FRAMES]
+            st = []
+            for i in ref:
+                x, y, s = org[i][0], org[i][1], int(sides[i])
+                mb = self._mb(i)
+                a = rgb_to_lab(self._gc(i))[mb]
+                b = rgb_to_lab(source(i)[0, y:y + s, x:x + s, :3].float().cpu())[mb]
+                st.append(torch.stack([a.mean(0), a.std(0), b.mean(0), b.std(0)]))
+            mg, sg, ms, ss = torch.stack(st).mean(0)
+            self.grade = (mg, (ss / sg.clamp_min(1e-3)).clamp(0.8, 1.25), ms)
+
+    def _gc(self, i):
+        s = int(self.sides[i])
+        return F.interpolate(self.gen[i].movedim(-1, 0)[None], size=(s, s), mode="bicubic", align_corners=False,
+                             antialias=True)[0].movedim(0, -1).clamp(0, 1)
+
+    def _mb(self, i):
+        s = int(self.sides[i])
+        mi = self.mk[min(i, self.mk.shape[0] - 1)]
+        return F.interpolate(mi[None, None], size=(s, s), mode="bilinear", align_corners=False)[0, 0] > 0.5
+
+    def paste(self, i, frame):
+        if i >= self.n or not self.on[i]:
+            return frame
+        x, y, s = self.org[i][0], self.org[i][1], int(self.sides[i])
+        gi, mb = self._gc(i), self._mb(i)
+        if self.grade is not None:
+            mg, k, ms = self.grade
             gi = lab_to_rgb((rgb_to_lab(gi) - mg) * k + ms)
-        if lock:
-            fit = _lock(out[i, y:y + s, x:x + s], gi, mbs[i])
+        if self.lock:
+            fit = _lock(frame[y:y + s, x:x + s], gi, mb)
             if fit is not None:
                 gi = _warp(gi, *fit).clamp(0, 1)
-        if keep_light:
+        if self.keep_light:
             sigma = max(1.0, s / 32)
-            gi = (_blur_rgb(out[i, y:y + s, x:x + s], sigma) + gi - _blur_rgb(gi, sigma)).clamp(0, 1)
-        m = _blur(mbs[i].float(), max(2.0, s / feather_div))[..., None]
-        out[i, y:y + s, x:x + s] = gi * m + out[i, y:y + s, x:x + s] * (1 - m)
-    return out.clamp_(0.0, 1.0)
+            gi = (_blur_rgb(frame[y:y + s, x:x + s], sigma) + gi - _blur_rgb(gi, sigma)).clamp(0, 1)
+        m = _blur(mb.float(), max(2.0, s / self.feather_div))[..., None]
+        frame[y:y + s, x:x + s] = gi * m + frame[y:y + s, x:x + s] * (1 - m)
+        return frame
 
 
 class MpiFaceTrackCrop:
@@ -421,21 +507,22 @@ class MpiFaceTrackCrop:
     )
     FUNCTION = "doit"
 
-    def doit(self, images, face_mask, size, zoom, scale, top_cut, hard_cut, mouth_mask=None, mouth_track=None):
+    def doit(self, images, face_mask, size, zoom, scale, top_cut, hard_cut, mouth_mask=None, mouth_track=None,
+             frames=None, src_size=None):
         objects = None
         if mouth_track is not None:
             packed = mouth_track["packed_masks"]
             if packed is not None:
                 packed = packed.cpu()  # bit-packed, small; the crop runs after MpiClearVram anyway
             if packed is None:  # the track found nothing: no lips anywhere
-                objects = torch.zeros(images.shape[0], 0, 8, 8, dtype=torch.bool)
+                objects = torch.zeros((images if images is not None else face_mask).shape[0], 0, 8, 8, dtype=torch.bool)
             else:
                 from comfy.ldm.sam3.tracker import unpack_masks  # type: ignore  # ComfyUI only here, the core stays torch-only
 
                 def objects(i):  # one frame at a time: every object of a long clip at full size would not fit in RAM
                     return unpack_masks(packed[i:i + 1])[0].cpu()
         return track_crop(images, face_mask, None if objects is not None else mouth_mask, size, zoom, scale, top_cut,
-                          hard_cut, mouth_objects=objects)
+                          hard_cut, mouth_objects=objects, frames=frames, src_size=src_size)
 
 
 class MpiFaceTrackPaste:
