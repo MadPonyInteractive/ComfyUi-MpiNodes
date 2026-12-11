@@ -137,14 +137,20 @@ def _lips_of_objects(objs, box):
     return out
 
 
-def _follow_face(objects, n, h, w):
+def _follow_face(objects, n, h, w, held=None):
     """One face per frame from the 'face' track's objects (a (n, k, H, W) tensor or a callable frame -> (k, H, W)):
     the first face found, then the same object for as long as SAM3 holds it. SAM3 never hands an id back, so a face
     it lost and found again is a NEW object: when the followed one is gone, the face is the new object nearest where
     it was, or one it followed before, back under its own id. Any other object seen before the loss is someone else
     and is never taken. H1 (MPI-538, 2026-12-11): object 0 on frames 0-62, the same face as objects 1, 2, 3 after
     that (3 gone on 104-105, back on 106-108); the Flow kept object 0 only, so frames 63-121 had no mask and the
-    source mouth stayed."""
+    source mouth stayed.
+    held(i, box) -> True when frame i's lips sit where a face in `box` has them (_lips_of_objects): while the lost
+    face's lips are still there, the face is too and SAM3 only missed it, so a new object is taken only if those lips
+    are its own. H1 again (2026-12-11, the engine's own tracks): SAM3 lost her face in a broad grin on f108-110 and
+    found a 'face' printed on the book she holds up on f111, ~270 px away; the follow took it, the crop slid onto the
+    book and her last second kept the source mouth, while the mouth track held her lips in place throughout. After a
+    cut the lips leave with the face, and the nearest new face is taken as before."""
     out = torch.zeros(n, h, w, dtype=torch.bool)
     cur, last, seen, mine = None, None, set(), set()
     for i in range(n):
@@ -154,6 +160,8 @@ def _follow_face(objects, n, h, w):
         here = {j: b for j in range(k) if (b := _face_box(m[j])) is not None}
         if cur not in here:
             new = [j for j in here if j in mine or j not in seen] if last is not None else list(here)
+            if new and last is not None and held is not None and held(i, last):
+                new = [j for j in new if held(i, here[j])]
             cur = None
             if new and last is None:
                 cur = min(new)
@@ -252,7 +260,12 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
         W, H = int(src_size[0]), int(src_size[1])
     kx, ky = W / w, H / h
     same = W == w and H == h
-    face = _masks(face_mask, n, h, w) if face_objects is None else _follow_face(face_objects, n, h, w)
+    def held(i, box):  # frame i's lips sit where a face in box has them (_follow_face)
+        objs = mouth_objects(i) if callable(mouth_objects) else mouth_objects[i]
+        return bool(objs.shape[0]) and int(_lips_of_objects(_masks(objs, objs.shape[0], h, w), box).sum()) >= _MIN_PX
+
+    face = (_masks(face_mask, n, h, w) if face_objects is None
+            else _follow_face(face_objects, n, h, w, held if mouth_objects is not None else None))
     mouth = _masks(mouth_mask, n, h, w) if mouth_mask is not None else torch.zeros_like(face)
 
     fb = [_face_box(face[i]) for i in range(n)]

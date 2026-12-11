@@ -221,6 +221,44 @@ def test_a_frame_with_lips_but_no_face_takes_the_nearest_face_moved_with_the_lip
     assert all(float(c[i].sum()) > 0 for i in range(N))
 
 
+def _book(i0):
+    """A small, wide 'face' far below-left of the clip's face from frame i0 on (H1: a face printed on the book she
+    holds up, found by SAM3 'face' once it lost her real face in a broad grin)."""
+    book = torch.zeros(N, H, W)
+    book[i0:, 220:240, 5:60] = 1
+    return book
+
+
+def test_a_far_new_face_is_not_taken_while_her_lips_are_still_where_her_face_was():
+    # H1, the engine's tracks (MPI-538, 2026-12-11): face lost f108-110, a printed face on the book found f111, ~270 px
+    # away; the crop slid onto the book and her last second kept the source mouth. Her lips never moved.
+    img, face, lips = _clip()
+    gone = face.clone()
+    gone[6:] = 0
+    _, a, ia, _ = track_crop(img, face, size=128, zoom=False, mouth_objects=_objects(lips, face))
+    _, b, ib, _ = track_crop(img, gone, size=128, zoom=False, mouth_objects=_objects(lips, face),
+                             face_objects=torch.stack([gone, _book(6)], 1))
+    assert all(float(b[i].sum()) > 0 for i in range(N))  # her face, moved with her lips, on every frame
+    assert all(abs(ib["origins"][i][0] - ia["origins"][i][0]) <= 3 and abs(ib["origins"][i][1] - ia["origins"][i][1]) <= 3
+               for i in range(N)), (ia["origins"], ib["origins"])
+
+
+def test_after_a_cut_the_new_face_is_still_taken():
+    # A cut: her face AND her lips leave together, and a face appears elsewhere with its own lips: that is taken.
+    img, face, lips = _clip()
+    cut = face.clone()
+    cut[6:] = 0
+    new = torch.zeros_like(face)
+    new[6:, 200:260, 250:290] = 1
+    lips2 = lips.clone()
+    lips2[6:] = 0
+    lips2[6:, 242:248, 260:280] = 1
+    _, m, info, _ = track_crop(img, cut, size=128, zoom=False, mouth_objects=_objects(lips2, cut),
+                               face_objects=torch.stack([cut, new], 1))
+    assert float(m[N - 1].sum()) > 0 and info["origins"][N - 1][0] > 150  # the square moved to the new face
+    # (frames next to the cut are in between: the 7-frame box smoothing slides across a cut, as before)
+
+
 def test_lips_far_from_the_face_do_not_bring_it_back():
     img, face, lips = _clip()
     gone = face.clone()
