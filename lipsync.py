@@ -43,10 +43,10 @@ def _blobs_in(m, min_share):
     apart stay one blob."""
     h, w = m.shape
     low = F.max_pool2d(m[None, None].float(), 4, 4, ceil_mode=True)
-    low = F.max_pool2d(low, 3, 1, 1)[0, 0]
+    low = _max_square(low)[0, 0]
     lab = torch.arange(1, low.numel() + 1, dtype=torch.float32).reshape(low.shape) * low
     while True:  # every cell takes its blob's highest id
-        nxt = F.max_pool2d(lab[None, None], 3, 1, 1)[0, 0] * low
+        nxt = _max_square(lab) * low
         if torch.equal(nxt, lab):
             break
         lab = nxt
@@ -82,16 +82,37 @@ def _masks(mask, n, h, w):
     return m > 0.5
 
 
+def _max_cross(x):
+    """Each pixel takes the max of itself and its 4 neighbours (outside the image ignored), on the last two dims.
+    F.max_pool2d's 3x3 gives the same values, but on the CPU over one channel it is ~100x slower than these shifted
+    maxima (a 1290x1290 mask: 63-92 ms a pass against well under 1 ms), and the mask growth runs it hundreds of times a
+    frame: 12 of a 2912x1680 Lip Sync run's 20 minutes (MPI-538, 2026-12-11)."""
+    y = x.clone()
+    y[..., 1:, :] = torch.maximum(y[..., 1:, :], x[..., :-1, :])
+    y[..., :-1, :] = torch.maximum(y[..., :-1, :], x[..., 1:, :])
+    y[..., :, 1:] = torch.maximum(y[..., :, 1:], x[..., :, :-1])
+    y[..., :, :-1] = torch.maximum(y[..., :, :-1], x[..., :, 1:])
+    return y
+
+
+def _max_square(x):
+    """_max_cross over the full 3x3 square: rows, then columns of that."""
+    y = x.clone()
+    y[..., 1:, :] = torch.maximum(y[..., 1:, :], x[..., :-1, :])
+    y[..., :-1, :] = torch.maximum(y[..., :-1, :], x[..., 1:, :])
+    z = y.clone()
+    z[..., :, 1:] = torch.maximum(z[..., :, 1:], y[..., :, :-1])
+    z[..., :, :-1] = torch.maximum(z[..., :, :-1], y[..., :, 1:])
+    return z
+
+
 def _dilate(m, r):
     """Grow a (H, W) or (N, H, W) 0/1 float mask by r px: square and cross 3x3 passes in turn make an octagon,
     close to the ellipse kernel the bench used at a fraction of a big kernel's cost."""
-    x = m[None, None] if m.dim() == 2 else m[:, None]
+    x = m
     for k in range(int(r)):
-        if k % 2 == 0:
-            x = F.max_pool2d(x, 3, 1, 1)
-        else:
-            x = torch.maximum(F.max_pool2d(x, (1, 3), 1, (0, 1)), F.max_pool2d(x, (3, 1), 1, (1, 0)))
-    return x[0, 0] if m.dim() == 2 else x[:, 0]
+        x = _max_square(x) if k % 2 == 0 else _max_cross(x)
+    return x
 
 
 def _lips_of_objects(objs, box):

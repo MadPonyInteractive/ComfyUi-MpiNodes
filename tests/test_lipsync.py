@@ -9,7 +9,7 @@ import sys
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from lipsync import (_LIPS_MIN_SHARE, _blobs, gated_level_db, lab_to_rgb, match_loudness, rgb_to_lab,  # noqa: E402
+from lipsync import (_LIPS_MIN_SHARE, _blobs, _dilate, gated_level_db, lab_to_rgb, match_loudness, rgb_to_lab,  # noqa: E402
                      track_crop, track_paste)
 
 N, H, W = 9, 300, 400
@@ -350,6 +350,39 @@ def test_lips_free_is_zero_over_the_grown_lips_only():
     top_c = int((lb[:, 0].min() - info["origins"][0][1]) * 128 / info["sides"][0])
     rows = torch.nonzero((free[0] == 0).any(1)).flatten()
     assert rows[0] <= top_c - 8, (int(rows[0]), top_c)
+
+
+def test_dilate_and_blobs_give_max_pools_values_far_faster():
+    # _dilate's and _blobs' 3x3 passes are shifted maxima now: the same values as F.max_pool2d (padding = outside
+    # ignored), ~100x faster on the CPU. The pool was 12 of a 2912x1680 Lip Sync run's 20 minutes (MPI-538).
+    import time
+    F = torch.nn.functional
+
+    def pool_dilate(m, r):  # the old _dilate, verbatim
+        x = m[None, None] if m.dim() == 2 else m[:, None]
+        for k in range(int(r)):
+            if k % 2 == 0:
+                x = F.max_pool2d(x, 3, 1, 1)
+            else:
+                x = torch.maximum(F.max_pool2d(x, (1, 3), 1, (0, 1)), F.max_pool2d(x, (3, 1), 1, (1, 0)))
+        return x[0, 0] if m.dim() == 2 else x[:, 0]
+
+    g = torch.Generator().manual_seed(5)
+    for shape, r in (((37, 53), 0), ((37, 53), 1), ((37, 53), 2), ((64, 48), 9), ((3, 40, 31), 6), ((1, 5), 4)):
+        m = (torch.rand(shape, generator=g) > 0.97).float()
+        m[..., 0, 0] = 1  # a pixel on the corner: the border is where padding differs
+        assert torch.equal(_dilate(m, r), pool_dilate(m, r)), (shape, r)
+    soft = torch.rand(20, 30, generator=g)
+    assert torch.equal(_dilate(soft, 5), pool_dilate(soft, 5))  # any values, not only 0/1
+    blob = torch.zeros(120, 160, dtype=torch.bool)
+    blob[10:50, 10:60] = True
+    blob[70:80, 100:150] = True
+    blob[90, 20] = True
+    assert torch.equal(_blobs(blob), blob & (torch.arange(120)[:, None] < 60))  # the big one only
+    big = (torch.rand(1000, 1000, generator=g) > 0.999).float()
+    t = time.time(); fast = _dilate(big, 20); t_fast = time.time() - t
+    t = time.time(); slow = pool_dilate(big, 20); t_slow = time.time() - t
+    assert torch.equal(fast, slow) and t_fast < t_slow / 5, (t_fast, t_slow)
 
 
 def test_lips_free_without_a_mouth_mask_holds_everything():
