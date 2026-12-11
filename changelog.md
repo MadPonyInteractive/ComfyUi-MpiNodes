@@ -295,3 +295,4 @@
 - MpiLoadVideo / MpiLoadVideoUpload - optional max_side (decode a smaller copy; width/height stay the file's) and a last output, path (the file's absolute path) (Cubric Studio MPI-1829)
 - MpiRegionTrack - optional width/height: masks and images may be a smaller copy, clicks, side and the report stay in the clip's pixels (Cubric Studio MPI-1829)
 - MpiSaveVideo - frames converted to 8-bit 8 at a time: the whole-clip conversion held two extra float32 copies (+25 GB for 136 frames of 4K); same bytes out (Cubric Studio MPI-1829)
+- MpiFaceTrackCrop / MpiFaceTrackCropVideo - optional face_track (the SAM3 'face' track): the face is followed across SAM3's object-id changes, and a frame with no face but the lips still found takes the nearest face moved with them; the Lip Sync Flow kept face object 0 only and lost the mask for the rest of a clip once SAM3 re-found the face as object 1 (real clip H1: frames 63-121 empty, now none) (Cubric Studio MPI-538)

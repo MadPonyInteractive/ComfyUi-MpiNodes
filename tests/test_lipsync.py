@@ -131,6 +131,18 @@ def test_lips_below_the_face_box_count_with_mouth_objects():
     assert big[low[4, oy:oy + s, ox:ox + s].bool()].all()
 
 
+def test_a_speck_far_off_in_the_lips_object_does_not_throw_the_lips_out():
+    # H1 frame 113: no face, and the lips object carried a speck ~250 px away; its box's centre left the face, the
+    # lips were thrown out and the frame kept the source mouth (MPI-538, 2026-12-11)
+    img, face, lips = _clip()
+    gone = face.clone()
+    gone[6:] = 0
+    speck = lips.clone()
+    speck[7, H - 5, W - 5] = 1
+    _, m, _, _ = track_crop(img, gone, size=128, zoom=False, mouth_objects=_objects(speck, face))
+    assert all(float(m[i].sum()) > 0 for i in range(N))
+
+
 def test_a_frame_without_lips_takes_its_neighbours_cut_and_lips():
     img, face, lips = _clip()
     gap = lips.clone()
@@ -149,6 +161,75 @@ def test_the_cut_is_smoothed_over_frames():
     _, mask, _, _lf = track_crop(img, face, tall, size=128, zoom=False)
     top = lambda m: int(torch.nonzero(m.any(1)).flatten()[0])
     assert abs(top(mask[4]) - top(mask[3])) <= 2, (top(mask[3]), top(mask[4]))  # unsmoothed: ~9 crop px
+
+
+def _person(dx):
+    """A second face (another person) dx px to the right of the clip's face, on every frame."""
+    _, face, _ = _clip()
+    other = torch.zeros_like(face)
+    other[:, :, dx:] = face[:, :, :W - dx]
+    return other
+
+
+def test_a_face_re_found_under_a_new_id_keeps_its_mask():
+    # SAM3 'face' lost H1's face on her smile and found it again as objects 1, 2, 3; the Flow kept object 0 only, so
+    # the mask was empty from frame 63 to the end and the source mouth stayed (MPI-538, 2026-12-11)
+    img, face, lips = _clip()
+    first, again = face.clone(), face.clone()
+    first[4:] = 0
+    again[:4] = 0
+    other = _person(250)  # another person on every frame: never taken for her
+    _, a, ia, _ = track_crop(img, face, lips, size=128, zoom=False)
+    _, b, ib, _ = track_crop(img, first, lips, size=128, zoom=False,
+                             face_objects=torch.stack([first, other, again], 1))
+    assert ia["origins"] == ib["origins"] and torch.equal(a, b)
+
+
+def test_a_face_that_blinks_out_and_back_under_its_own_id_is_kept():
+    # H1 object 3: frames 102-103, gone 104-105, back 106-108 under the same id
+    img, face, lips = _clip()
+    blink = face.clone()
+    blink[4:6] = 0
+    other = _person(250)
+    _, m, _, _ = track_crop(img, blink, size=128, zoom=False, face_objects=torch.stack([blink, other], 1))
+    assert all(float(m[i].sum()) > 0 for i in (0, 1, 2, 3, 6, 7, 8))
+
+
+def test_another_persons_face_is_not_taken_when_ours_is_lost():
+    img, face, lips = _clip()
+    first = face.clone()
+    first[4:] = 0
+    lips = lips.clone()
+    lips[4:] = 0  # no lips either: nothing says her face is still there
+    other = _person(250)
+    _, m, info, _ = track_crop(img, first, lips, size=128, zoom=False,
+                               face_objects=torch.stack([first, other], 1))
+    assert all(float(m[i].sum()) == 0 for i in range(4, N))
+    assert max(o[0] for o in info["origins"]) < 150  # the square stays where she was
+
+
+def test_a_frame_with_lips_but_no_face_takes_the_nearest_face_moved_with_the_lips():
+    # H1's smiling profile, frames 109-121: no 'face' object at all, but 'mouth, lips and jaw' still found her lips
+    img, face, lips = _clip()
+    gone = face.clone()
+    gone[6:] = 0
+    _, a, ia, _ = track_crop(img, face, lips, size=128, zoom=False)
+    _, b, ib, _ = track_crop(img, gone, lips, size=128, zoom=False)
+    assert all(float(b[i].sum()) > 0 for i in range(N))
+    assert float((a - b).abs().mean()) < 0.01, float((a - b).abs().mean())
+    _, c, _, _ = track_crop(img, gone, size=128, zoom=False, mouth_objects=_objects(lips, face))
+    assert all(float(c[i].sum()) > 0 for i in range(N))
+
+
+def test_lips_far_from_the_face_do_not_bring_it_back():
+    img, face, lips = _clip()
+    gone = face.clone()
+    gone[6:] = 0
+    far = lips.clone()
+    far[6:] = 0
+    far[6:, 200:206, 300:330] = 1  # someone else's mouth, far from where her face was
+    _, m, _, _ = track_crop(img, gone, far, size=128, zoom=False)
+    assert all(float(m[i].sum()) == 0 for i in range(6, N))
 
 
 def test_no_face_raises():
