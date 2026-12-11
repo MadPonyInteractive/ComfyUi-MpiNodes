@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 from .help_funcs import find_ffmpeg, video_has_audio_stream
-from .video import AUDIO_BITRATE, _decode_cmd, _probe_video_meta
+from .video import AUDIO_BITRATE, _audio_has_samples, _decode_cmd, _probe_video_meta, _write_wav
 
 
 def _drain(stream, sink):
@@ -59,15 +59,22 @@ def probe(tag, path):
 
 
 class VideoStream:
-    def __init__(self, tag, path, out_w, out_h, out_fps, filename_prefix, decode_args=None):
+    def __init__(self, tag, path, out_w, out_h, out_fps, filename_prefix, decode_args=None, force_rate=0.0,
+                 audio=None):
         """`decode_args`: extra output options for the decode (MpiRepairCadence passes
-        `-fps_mode passthrough`, so frame i is the file's frame i, never a duplicate ffmpeg made)."""
+        `-fps_mode passthrough`, so frame i is the file's frame i, never a duplicate ffmpeg made).
+        `force_rate` > 0: the frames are read re-timed to that rate, the loaders' own `fps` filter, so frame i is
+        Mpi Load Video force_rate's frame i (Lip Sync works at 24 fps, MPI-538).
+        `audio` (an AUDIO): this sound goes on the result instead of the source's, padded with silence or cut to
+        the picture (Lip Sync ships the new voice, not the clip's). An AUDIO with no samples = no sound."""
         self.tag = tag
         self.path = path
         self.ffmpeg, self.w, self.h, self.fps = probe(tag, path)
         self.out_w, self.out_h, self.out_fps = int(out_w), int(out_h), out_fps
         self.filename_prefix = filename_prefix
         self.decode_args = list(decode_args or [])
+        self.force_rate = float(force_rate or 0.0)
+        self.audio = audio
         self.written = 0
 
     def __enter__(self):
@@ -75,12 +82,15 @@ class VideoStream:
             self.filename_prefix, folder_paths.get_output_directory(), self.out_w, self.out_h)
         self.name = f"{filename}_{counter:05}.mp4"
         self.out_path = os.path.join(full_output_folder, self.name)
-        self.has_audio = video_has_audio_stream(self.path)
+        if self.audio is not None:
+            self.has_audio = _audio_has_samples(self.audio)
+        else:
+            self.has_audio = video_has_audio_stream(self.path)
         # With audio the frames go to a temp mp4 first: its length is only known at the end, and
         # finish() cuts or pads the audio to it.
         self.video_path = tempfile.mktemp(suffix=".mp4", dir=full_output_folder) if self.has_audio else self.out_path
 
-        dec_cmd = _decode_cmd(self.ffmpeg, self.path)
+        dec_cmd = _decode_cmd(self.ffmpeg, self.path, self.force_rate)
         if self.decode_args:  # output options go after `-i <file>`, before the rawvideo ones
             dec_cmd = dec_cmd[:3] + self.decode_args + dec_cmd[3:]
         self.dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -125,7 +135,22 @@ class VideoStream:
             raise RuntimeError(f"[{self.tag}] ffmpeg decode failed:\n{_tail(self.dec_err)}")
         if self.enc.wait() != 0:
             raise RuntimeError(f"[{self.tag}] ffmpeg encode failed:\n{_tail(self.enc_err)}")
-        if self.has_audio:
+        if self.has_audio and self.audio is not None:
+            duration = self.written / self.out_fps
+            wav = tempfile.mktemp(suffix=".wav")
+            try:
+                _write_wav(self.audio["waveform"], self.audio["sample_rate"], wav)
+                # The same encode Mpi Save Video makes of an AUDIO: AAC, padded with silence, cut to the picture.
+                mux = subprocess.run([self.ffmpeg, "-y", "-i", self.video_path, "-i", wav, "-map", "0:v", "-map", "1:a",
+                                      "-c:v", "copy", "-c:a", "aac", "-b:a", AUDIO_BITRATE, "-af", "apad",
+                                      "-t", f"{duration:.6f}", "-movflags", "+faststart", self.out_path],
+                                     capture_output=True)
+            finally:
+                if os.path.exists(wav):
+                    os.remove(wav)
+            if mux.returncode != 0:
+                raise RuntimeError(f"[{self.tag}] ffmpeg audio mux failed:\n{mux.stderr.decode('utf-8', 'replace')[-2000:]}")
+        elif self.has_audio:
             duration = self.written / self.out_fps
             head = [self.ffmpeg, "-y", "-i", self.video_path, "-i", self.path, "-map", "0:v", "-map", "1:a:0", "-c:v", "copy"]
             tail = ["-t", f"{duration:.6f}", "-movflags", "+faststart", self.out_path]

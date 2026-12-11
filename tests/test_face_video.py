@@ -100,6 +100,45 @@ def test_paste_video_is_the_whole_clip_paste():
         assert abs(fps - FPS) < 0.01 and video.video_has_audio_stream(path)
 
 
+RATE = 6  # a re-time, as Lip Sync loads every clip at 24 fps (MPI-538)
+IMAGES_R, N_R = video._decode_frames(FFMPEG, CLIP, W, H, RATE)
+
+
+def _sound(path):
+    """The file's sound as 16 kHz mono int16 samples."""
+    raw = subprocess.run([FFMPEG, "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+                         check=True, capture_output=True).stdout
+    return torch.frombuffer(bytearray(raw), dtype=torch.int16).float()
+
+
+def test_crop_video_follows_the_loaders_force_rate():
+    assert N_R < N
+    m = disc(W, H)[:N_R]
+    a = lips.track_crop(IMAGES_R, m, m, 256, True, 1.6, 0.35, False)
+    b = fv.MpiFaceTrackCropVideo().doit(CLIP, m, 256, True, 1.6, 0.35, False, m, force_rate=RATE)
+    assert all(torch.equal(x, y) for x, y in [(a[0], b[0]), (a[1], b[1]), (a[3], b[3])]) and a[2] == b[2]
+
+
+def test_paste_video_force_rate_and_new_voice():
+    m = disc(W, H)[:N_R]
+    crop, cmask, info, _ = lips.track_crop(IMAGES_R, m, m, 256, True, 1.6, 0.35, False)
+    gen = crop * 0.8 + 0.1
+    t = torch.arange(int(16000 * 0.3)) / 16000.0
+    voice = {"waveform": torch.sin(2 * torch.pi * 1000 * t)[None, None] * 0.5, "sample_rate": 16000}  # 0.3 s, short
+    want = lips.track_paste(IMAGES_R, gen, cmask, info, True, False, True, 24)
+    path = fv.MpiFaceTrackPasteVideo().doit(CLIP, gen, cmask, info, True, False, True, 24, "fvr", RATE,
+                                            voice)["result"][0]
+    got, n = video._decode_frames(FFMPEG, path, W, H)
+    assert n == N_R and (got - want).abs().mean() < 0.01, (got - want).abs().mean()
+    assert abs(video._probe_video_meta(FFMPEG, path)[2] - RATE) < 0.01
+    s = _sound(path)
+    assert abs(len(s) / 16000 - N_R / RATE) < 0.06, (len(s) / 16000, N_R / RATE)  # padded to the picture
+    head = s[:4000]  # the voice, not the source's 440 Hz: ~1000 crossings a second
+    crossings = int(((head[:-1] >= 0) != (head[1:] >= 0)).sum()) / 2 / (len(head) / 16000)
+    assert 900 < crossings < 1100, crossings
+    assert s[int(16000 * 0.4):].abs().max() < 50  # silence after the 0.3 s voice
+
+
 def test_loader_max_side_keeps_the_files_size():
     out = video.MpiLoadVideo().load(CLIP, False, 0.0, 320)
     assert tuple(out[0].shape[1:3]) == (180, 320) and (out[5], out[6]) == (W, H) and out[8]
