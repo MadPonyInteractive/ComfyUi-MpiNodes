@@ -79,17 +79,19 @@ GIB = 1024 ** 3
 # 16 GB card, time per NEW frame (17 shared with the next window) rose from 1.24 s
 # a step at 252 M px-frames to 1.61 s at 453 M. Below ~250 M window size barely
 # matters: 124 frames at 2K took 471 s in one pass and 468 s in three 56-frame
-# windows. So a window stops at FASTEST_PX_FRAMES, the fewest seams for no time.
-FASTEST_PX_FRAMES = 250e6
+# windows. H3 windows no longer stop there (Cubric Studio MPI-1866): that cap
+# windowed every 2K and 4K clip on ANY card (4K: 51 frames, the 3x-overlap floor),
+# so a 7 s portrait 4K clip refined in 9 windows on a 96 GB card using 32 GB, and
+# every seam showed. An H3 clip the card holds is
+# ONE pass; windows are for memory only. LTX keeps its speed cap below.
 # Memory: the largest pass that still ran at full speed was 293 M px-frames on a
 # 12 GB card (10.5 GiB usable; 333 M streamed weights over PCIe at 3x the time)
 # and 453 M on a 16 GB card (14.6 GiB; 493 M ran out of memory). That line is
 # 39 M px-frames per GiB above 3 GiB the engine keeps for itself; 0.9 of it.
 FIXED_GIB = 3.0
 PX_FRAMES_PER_GIB = 0.9 * 39e6
-# A window of 29 frames at 4K shares 17 of them with the next: most of each pass
-# would be redone overlap. Where the card holds more, a window is at least this
-# many times the overlap.
+# LTX: a speed-capped window is at least this many times the overlap where the
+# card holds more, or most of each pass would be redone overlap.
 MIN_OVERLAPS = 3
 
 # LTX 2.5 stage-2 refines (Cubric Studio MPI-1450), same pixel-frames shape,
@@ -108,26 +110,44 @@ LTXV_PX_FRAMES_PER_GIB = 0.9 * 75e6
 
 def auto_window_frames(area, usable, overlap_frames=17, ltxv=False):
     """Window ceiling in VIDEO frames for `area` output pixels (width * height of
-    the latent being sampled) on an engine with `usable` bytes of VRAM: the
-    fastest size, or the most the card holds at full speed if that is less.
-    `ltxv` picks LTX's measured constants instead of H3's."""
-    per_gib = LTXV_PX_FRAMES_PER_GIB if ltxv else PX_FRAMES_PER_GIB
-    best = LTXV_FASTEST_PX_FRAMES if ltxv else FASTEST_PX_FRAMES
-    holds = max(0.0, usable / GIB - FIXED_GIB) * per_gib / max(1, area)
-    fastest = max(best / max(1, area), MIN_OVERLAPS * overlap_frames)
+    the latent being sampled) on an engine with `usable` bytes of VRAM. H3: the
+    most the card holds at full speed. `ltxv`: LTX's measured constants, and its
+    fastest size if that is less."""
+    if not ltxv:
+        return max(1, int(max(0.0, usable / GIB - FIXED_GIB) * PX_FRAMES_PER_GIB / max(1, area)))
+    holds = max(0.0, usable / GIB - FIXED_GIB) * LTXV_PX_FRAMES_PER_GIB / max(1, area)
+    fastest = max(LTXV_FASTEST_PX_FRAMES / max(1, area), MIN_OVERLAPS * overlap_frames)
     return max(1, int(min(holds, fastest)))
 
 
+def _aimdo_vram():
+    """Bytes ComfyUI's dynamic VRAM (comfy-aimdo) holds: weight pages it evicts on
+    its own under pressure, so all of it is the sampler's to take. 0 when the
+    engine runs without it."""
+    if not getattr(getattr(comfy, "memory_management", None), "aimdo_enabled", False):
+        return 0
+    import comfy_aimdo.control  # type: ignore
+    return comfy_aimdo.control.get_total_vram_usage()
+
+
 def usable_vram(device):
-    """Bytes the sampler could have on `device` if ComfyUI evicted every model:
-    free memory plus what loaded models hold. What else holds the card (the
-    desktop, another process) is not counted, which is the point. On a RunPod
-    Pod this runs on the Pod's engine, so it measures the Pod's GPU."""
+    """(bytes, detail): what the sampler could have on `device` if ComfyUI evicted
+    every model - free memory, weights the torch allocator holds for loaded models,
+    and dynamic VRAM's weight pages. What else holds the card (the desktop, another
+    process) is not counted, which is the point. On a RunPod Pod this runs on the
+    Pod's engine, so it measures the Pod's GPU.
+
+    Dynamic VRAM's pages are counted whole from comfy-aimdo, not per model through
+    current_loaded_models: that count read 10.3 GiB usable on 16, 32 and 96 GB
+    cards alike (MPI-1866). The detail names each part so a reading can be checked."""
     free = comfy.model_management.get_free_memory(device)
-    held = sum(m.model_loaded_memory()
-               for m in comfy.model_management.current_loaded_models
-               if m.device == device)
-    return free + held
+    weights = sum(m.model.model.model_loaded_weight_memory
+                  for m in comfy.model_management.current_loaded_models
+                  if m.device == device)
+    paged = _aimdo_vram()
+    usable = free + weights + paged
+    return usable, (f"{usable / GIB:.1f} GiB usable VRAM = {free / GIB:.1f} free"
+                    f" + {weights / GIB:.1f} loaded weights + {paged / GIB:.1f} dynamic VRAM")
 
 
 def plan_windows(total, window, overlap, grid=1):
@@ -600,9 +620,9 @@ class MpiWindowedSampler:
         if window_frames <= 0:
             spatial = getattr(latent_format, "spacial_downscale_ratio", 8)
             area = video.shape[-1] * video.shape[-2] * spatial * spatial
-            usable = usable_vram(guider.model_patcher.load_device)
+            usable, vram = usable_vram(guider.model_patcher.load_device)
             ceiling = auto_window_frames(area, usable, overlap_frames, ltxv=causal)
-            source = f"auto: {usable / GIB:.1f} GiB usable VRAM at {area} px"
+            source = f"auto: {vram} at {area} px"
         window = max(1, frames_to_latent(ceiling, grid, ratio, total, causal))
         overlap = frames_to_latent(overlap_frames, grid, ratio, max(0, window - 1), causal)
 
@@ -932,9 +952,9 @@ class MpiStepWindowedSampler(MpiWindowedSampler):
         if window_frames <= 0:
             spatial = getattr(latent_format, "spacial_downscale_ratio", 8)
             area = video.shape[-1] * video.shape[-2] * spatial * spatial
-            usable = usable_vram(guider.model_patcher.load_device)
+            usable, vram = usable_vram(guider.model_patcher.load_device)
             ceiling = auto_window_frames(area, usable, overlap_frames, ltxv=causal)
-            source = f"auto: {usable / GIB:.1f} GiB usable VRAM at {area} px"
+            source = f"auto: {vram} at {area} px"
         window = max(1, frames_to_latent(ceiling, grid, ratio, total, causal))
         overlap = frames_to_latent(overlap_frames, grid, ratio, max(0, window - 1), causal)
         spans = ([(0, total)] if _appended_guides(guider) or _looped(guider)
@@ -1152,9 +1172,9 @@ class MpiChainedWindowSampler(MpiWindowedSampler):
         if window_frames <= 0:
             spatial = getattr(latent_format, "spacial_downscale_ratio", 8)
             area = video.shape[-1] * video.shape[-2] * spatial * spatial
-            usable = usable_vram(guider.model_patcher.load_device)
+            usable, vram = usable_vram(guider.model_patcher.load_device)
             ceiling = auto_window_frames(area, usable, carry_frames, ltxv=causal)
-            source = f"auto: {usable / GIB:.1f} GiB usable VRAM at {area} px"
+            source = f"auto: {vram} at {area} px"
         window = max(1, frames_to_latent(ceiling, grid, ratio, total, causal))
         carry = frames_to_latent(carry_frames, grid, ratio, total, causal)
         guides = _appended_guides(guider)

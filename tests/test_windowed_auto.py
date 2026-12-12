@@ -49,25 +49,22 @@ def test_never_above_what_ran_at_full_speed():
         assert type(got) is int, type(got)
 
 
-def test_stops_at_the_fastest_size():
-    # Past ~250 M px-frames a bigger window costs more per frame, so a card that holds
-    # more (16 GB holds ~172 at 2K) still stops near 105. The old ladder gave 90.
-    assert 100 <= sampler.auto_window_frames(P2K, 14.6 * GIB) <= 110
-    assert 100 <= sampler.auto_window_frames(P2K, 22 * GIB) <= 110
-    # A 12 GB card gets the same: the old ladder scaled it down to 64.
-    assert 100 <= sampler.auto_window_frames(P2K, 10.5 * GIB) <= 110
-    # The old ladder never windowed under 850 k px: a long 960x544 clip is split now.
-    assert sampler.auto_window_frames(960 * 544, 48 * GIB) < 600
-
-
-def test_overlap_floor_only_where_the_card_holds_it():
-    # 4K on 16 GB: 250 M px-frames is 29 frames, mostly overlap; the card holds ~48.
-    got = sampler.auto_window_frames(3840 * 2176, 14.6 * GIB)
-    assert 45 <= got <= 51, got
-    # On 12 GB the card holds ~31: memory wins over the floor.
-    assert sampler.auto_window_frames(3840 * 2176, 10.5 * GIB) <= 32
-    # A wider overlap raises the floor.
-    assert sampler.auto_window_frames(3840 * 2176, 48 * GIB, overlap_frames=25) == 75
+def test_h3_windows_only_for_memory():
+    # MPI-1866: no speed cap. A card that holds the clip refines it in ONE pass.
+    # 16 GB at 2K holds ~172 (192 ran there), no longer stopped at ~105.
+    assert 165 <= sampler.auto_window_frames(P2K, 14.6 * GIB) <= 192
+    # 12 GB at 2K: memory still binds (107 ran at full speed, 141 crawled).
+    assert 100 <= sampler.auto_window_frames(P2K, 10.5 * GIB) < 141
+    # 4K portrait (2160x3840) on a 96 GB Pod with ~90 GiB usable: a 7 s clip (169
+    # frames) and a 10 s one (241) are one pass. The old cap gave 51 = 9 windows.
+    assert sampler.auto_window_frames(2160 * 3840, 90 * GIB) >= 241
+    # 2K portrait (1472x2560) on the same Pod: a 10 s clip is one pass (old cap: 66).
+    assert sampler.auto_window_frames(1472 * 2560, 90 * GIB) >= 241
+    # 4K on 16 GB keeps windows: the card holds ~48.
+    assert 45 <= sampler.auto_window_frames(3840 * 2176, 14.6 * GIB) <= 51
+    # The overlap no longer moves an H3 ceiling.
+    assert (sampler.auto_window_frames(3840 * 2176, 48 * GIB, overlap_frames=25)
+            == sampler.auto_window_frames(3840 * 2176, 48 * GIB))
 
 
 def test_monotonic_and_floor():
@@ -84,19 +81,46 @@ def test_monotonic_and_floor():
     assert sampler.auto_window_frames(1, 0) == 1
 
 
+class _Weights:
+    def __init__(self, size):
+        self.model_loaded_weight_memory = size
+
+
+class _Patcher:
+    def __init__(self, size):
+        self.model = _Weights(size)
+
+
 class _Loaded:
     def __init__(self, device, size):
-        self.device, self.size = device, size
-
-    def model_loaded_memory(self):
-        return self.size
+        self.device, self.model = device, _Patcher(size)
 
 
 def test_usable_vram_counts_evictable_models_on_the_same_device():
     mm.get_free_memory = lambda dev: 3 * GIB
     mm.current_loaded_models = [_Loaded("cuda:0", 9 * GIB), _Loaded("cuda:0", 2 * GIB),
                                 _Loaded("cuda:1", 40 * GIB)]
-    assert sampler.usable_vram("cuda:0") == 14 * GIB
+    sys.modules["comfy"].memory_management = types.SimpleNamespace(aimdo_enabled=False)
+    usable, detail = sampler.usable_vram("cuda:0")
+    assert usable == 14 * GIB, usable
+    assert "14.0 GiB usable" in detail and "0.0 dynamic VRAM" in detail, detail
+
+
+def test_usable_vram_counts_dynamic_vram_pages_whole():
+    # MPI-1866: with dynamic VRAM on, weight pages live in comfy-aimdo, which drops
+    # them under pressure; the old count read 10.3 GiB on a 96 GB card.
+    mm.get_free_memory = lambda dev: 10 * GIB
+    mm.current_loaded_models = [_Loaded("cuda:0", 1 * GIB)]
+    sys.modules["comfy"].memory_management = types.SimpleNamespace(aimdo_enabled=True)
+    control = types.ModuleType("comfy_aimdo.control")
+    control.get_total_vram_usage = lambda: 70 * GIB
+    sys.modules["comfy_aimdo"] = types.ModuleType("comfy_aimdo")
+    sys.modules["comfy_aimdo"].control = control
+    sys.modules["comfy_aimdo.control"] = control
+    usable, detail = sampler.usable_vram("cuda:0")
+    assert usable == 81 * GIB, usable
+    assert "70.0 dynamic VRAM" in detail, detail
+    sys.modules["comfy"].memory_management = types.SimpleNamespace(aimdo_enabled=False)
 
 
 # LTX 2.5 stage-2 refines (Cubric Studio MPI-1450), 16 GB card, 13.7 GiB usable:
@@ -114,8 +138,8 @@ def test_ltxv_never_above_what_ran_and_stops_at_its_fastest_size():
     for usable in (10.5, 13.7, 22, 80):
         assert 90 <= sampler.auto_window_frames(LTX_2K, usable * GIB, ltxv=True) <= 96
         assert 225 <= sampler.auto_window_frames(LTX_SD, usable * GIB, ltxv=True) <= 234
-    # H3's numbers are untouched by the LTX branch.
-    assert 100 <= sampler.auto_window_frames(P2K, 14.6 * GIB) <= 110
+    # H3's numbers are untouched by the LTX branch (no speed cap, MPI-1866).
+    assert 165 <= sampler.auto_window_frames(P2K, 14.6 * GIB) <= 192
 
 
 def test_ltxv_memory_binds_only_on_small_cards():
@@ -130,10 +154,10 @@ def test_ltxv_memory_binds_only_on_small_cards():
 
 if __name__ == "__main__":
     test_never_above_what_ran_at_full_speed()
-    test_stops_at_the_fastest_size()
-    test_overlap_floor_only_where_the_card_holds_it()
+    test_h3_windows_only_for_memory()
     test_monotonic_and_floor()
     test_ltxv_never_above_what_ran_and_stops_at_its_fastest_size()
     test_ltxv_memory_binds_only_on_small_cards()
     test_usable_vram_counts_evictable_models_on_the_same_device()
+    test_usable_vram_counts_dynamic_vram_pages_whole()
     print("ok")
