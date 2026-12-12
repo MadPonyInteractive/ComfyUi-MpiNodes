@@ -150,6 +150,75 @@ def usable_vram(device):
                     f" + {weights / GIB:.1f} loaded weights + {paged / GIB:.1f} dynamic VRAM")
 
 
+# Core's BlockSparseAttention (comfy_extras/nodes_sparse_attention.py, "sol-attn" on
+# the Cubric H3 refines since MPI-1632) is not what the window sizes above were
+# measured with (dense, MPI-1350), and it breaks windows (Cubric Studio MPI-1866):
+#  - it takes ONE workspace block of ~32 bytes per px-frame (sol_attn_chunked: a 4K
+#    window of 205 frames asked 51.48 GiB and was refused on a 96 GB card with 59 GiB
+#    free; 2K 328 frames in one pass, ~37 GiB, ran there);
+#  - windows after the first come out speckled, washed and dark, window 1 marked too
+#    (RTX 5090, 2K 2-window refines), where one pass of the same clip is clean. An
+#    Extend chain with it was "completely destroyed by the last window" (2026-12-02).
+# So a windowed pass runs dense, and so does one pass whose workspace would take more
+# than SPARSE_SHARE of the card. 96 GB fits the 2K 328-frame pass, not the 4K window;
+# a 5090 (30.7 GiB) fits a 5 s 2K pass.
+SPARSE_BYTES_PER_PX_FRAME = 32.3
+SPARSE_SHARE = 0.5
+
+
+def sparse_attention_fits(px_frames, usable):
+    """Whether one sol-attn pass of `px_frames` (video frames x output px) leaves the
+    card room: its workspace block within SPARSE_SHARE of `usable` bytes."""
+    return px_frames * SPARSE_BYTES_PER_PX_FRAME <= SPARSE_SHARE * usable
+
+
+def _sparse_patches(guiders):
+    """Core BlockSparseAttention patch objects on these guiders' models, found through
+    the ON_CLEANUP callback it registers under 'block_sparse_attention' (the lambda
+    holds the patch). Empty when no guider carries one."""
+    found = {}
+    for g in guiders:
+        callbacks = getattr(getattr(g, "model_patcher", None), "callbacks", None) or {}
+        for by_key in callbacks.values():
+            for cb in (by_key or {}).get("block_sparse_attention", []):
+                for cell in getattr(cb, "__closure__", None) or ():
+                    obj = cell.cell_contents
+                    if hasattr(obj, "min_tokens") and hasattr(obj, "dense_reason"):
+                        found[id(obj)] = obj
+    return list(found.values())
+
+
+@contextlib.contextmanager
+def _dense_attention(patches):
+    """Run these sparse-attention patches dense for the duration: `dense_reason` sends
+    every call under `min_tokens` to dense attention, whatever its sigma."""
+    saved = [(p, p.min_tokens) for p in patches]
+    for p in patches:
+        p.min_tokens = float("inf")
+    try:
+        yield
+    finally:
+        for p, value in saved:
+            p.min_tokens = value
+
+
+def _sparse_decision(guiders, windowed, px_frames, usable):
+    """(patches to run dense, why) for a pass: [] and None when it keeps sparse
+    attention or the model has none. `usable` None = read it now."""
+    patches = _sparse_patches(guiders)
+    if not patches:
+        return [], None
+    if windowed:
+        return patches, "sparse attention off: it breaks windows after the first (MPI-1866)"
+    if usable is None:
+        usable = usable_vram(guiders[0].model_patcher.load_device)[0]
+    if not sparse_attention_fits(px_frames, usable):
+        need = px_frames * SPARSE_BYTES_PER_PX_FRAME / GIB
+        return patches, (f"sparse attention off: its {need:.1f} GiB workspace is over "
+                         f"{SPARSE_SHARE:.0%} of {usable / GIB:.1f} GiB usable")
+    return [], None
+
+
 def plan_windows(total, window, overlap, grid=1):
     """Cover [0, total) with windows of AT MOST `window` frames, overlapping.
 
@@ -616,10 +685,10 @@ class MpiWindowedSampler:
         def frames(t):
             return latent_to_frames(t, grid, ratio, causal)
 
-        ceiling, source = window_frames, "set on the widget"
+        spatial = getattr(latent_format, "spacial_downscale_ratio", 8)
+        area = video.shape[-1] * video.shape[-2] * spatial * spatial
+        ceiling, source, usable = window_frames, "set on the widget", None
         if window_frames <= 0:
-            spatial = getattr(latent_format, "spacial_downscale_ratio", 8)
-            area = video.shape[-1] * video.shape[-2] * spatial * spatial
             usable, vram = usable_vram(guider.model_patcher.load_device)
             ceiling = auto_window_frames(area, usable, overlap_frames, ltxv=causal)
             source = f"auto: {vram} at {area} px"
@@ -630,6 +699,7 @@ class MpiWindowedSampler:
         looped = _looped(guider)
         spans = [(0, total)] if guides or looped else plan_windows(total, window, overlap, grid)
         disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
+        dense, dense_why = _sparse_decision([guider], len(spans) > 1, frames(total) * area, usable)
 
         # One noise field for the whole clip, sliced per window. Generating noise
         # per window instead would hand the two sides of a seam different noise,
@@ -645,10 +715,12 @@ class MpiWindowedSampler:
                        "appended to this latent, and windows would cut them off"
                        if guides else
                        f"at or under the {ceiling}-frame ceiling ({source})")
-                    + ", so nothing was windowed")
+                    + ", so nothing was windowed"
+                    + (f"; {dense_why}" if dense_why else ""))
             print(f"[MpiWindowedSampler] {info}")
-            out, out_denoised = self._sample_once(
-                guider, sampler, sigmas, latent, full_noise, noise.seed, disable_pbar)
+            with _dense_attention(dense):
+                out, out_denoised = self._sample_once(
+                    guider, sampler, sigmas, latent, full_noise, noise.seed, disable_pbar)
             return (out, out_denoised, info)
 
         # Every window is grid-aligned and equal length, so one conversion
@@ -662,7 +734,8 @@ class MpiWindowedSampler:
             f"Clip is {frames(total)} video frames ({total} "
             f"latent). Ceiling {ceiling} frames ({source}), "
             f"{overlap_frames} frames of overlap asked; grid {grid}, "
-            f"{ratio} video frames per latent frame. spans={spans}")
+            f"{ratio} video frames per latent frame. spans={spans}"
+            + (f"; {dense_why}" if dense_why else ""))
         print(f"[MpiWindowedSampler] {info}")
 
         out_full = torch.zeros_like(video)
@@ -714,7 +787,8 @@ class MpiWindowedSampler:
             # far more than the sampling it protects. The sampler's own tqdm is off:
             # `pbar` above is the one bar.
             with _window_positions(guider, start), \
-                    _window_keyframes(guider, start, end, total, (a0, a1)):
+                    _window_keyframes(guider, start, end, total, (a0, a1)), \
+                    _dense_attention(dense):
                 result = guider.sample(
                     seg_noise, seg_latent["samples"], sampler, sigmas,
                     denoise_mask=seg_latent.get("noise_mask", None),
@@ -948,10 +1022,10 @@ class MpiStepWindowedSampler(MpiWindowedSampler):
         causal = _is_ltxv(latent_format)
         audio_dim = _audio_time_dim(latent_format)
         audio_len = audio[0].shape[audio_dim] if audio else 0
-        ceiling, source = window_frames, "set on the widget"
+        spatial = getattr(latent_format, "spacial_downscale_ratio", 8)
+        area = video.shape[-1] * video.shape[-2] * spatial * spatial
+        ceiling, source, usable = window_frames, "set on the widget", None
         if window_frames <= 0:
-            spatial = getattr(latent_format, "spacial_downscale_ratio", 8)
-            area = video.shape[-1] * video.shape[-2] * spatial * spatial
             usable, vram = usable_vram(guider.model_patcher.load_device)
             ceiling = auto_window_frames(area, usable, overlap_frames, ltxv=causal)
             source = f"auto: {vram} at {area} px"
@@ -963,14 +1037,18 @@ class MpiStepWindowedSampler(MpiWindowedSampler):
 
         full_noise = noise.generate_noise(latent)
         if len(spans) == 1:
+            dense, dense_why = _sparse_decision(
+                [guider], False, latent_to_frames(total, grid, ratio, causal) * area, usable)
             info = (f"single pass: {total} latent frames "
                     f"({latent_to_frames(total, grid, ratio, causal)} video), "
                     + (LOOP_SINGLE_PASS if _looped(guider) else
                        f"at or under the {ceiling}-frame ceiling ({source})")
-                    + ", so nothing was windowed")
+                    + ", so nothing was windowed"
+                    + (f"; {dense_why}" if dense_why else ""))
             print(f"[MpiStepWindowedSampler] {info}")
-            out, out_denoised = self._sample_once(
-                guider, sampler, sigmas, latent, full_noise, noise.seed, disable_pbar)
+            with _dense_attention(dense):
+                out, out_denoised = self._sample_once(
+                    guider, sampler, sigmas, latent, full_noise, noise.seed, disable_pbar)
             return (out, out_denoised, info)
 
         guiders = [window_guiders.get(f"window_guider_{i + 1}") or guider
@@ -979,6 +1057,7 @@ class MpiStepWindowedSampler(MpiWindowedSampler):
             if g.model_patcher.model is not guider.model_patcher.model:
                 raise ValueError(f"Mpi Step Windowed Sampler: window_guider_{i + 1} wraps a "
                                  "different model than the main guider.")
+        dense, dense_why = _sparse_decision([guider] + guiders, True, 0, usable)
         unused = [k for k, v in window_guiders.items() if v is not None
                   and int(k.rsplit("_", 1)[1]) > len(spans)]
         noise_video, noise_rest = _split_av(full_noise)
@@ -993,7 +1072,8 @@ class MpiStepWindowedSampler(MpiWindowedSampler):
                 f"overlap asked. spans={spans} audio={audio_spans}. "
                 f"Own guider on windows {[i + 1 for i, g in enumerate(guiders) if g is not guider] or 'none'}. "
                 f"Earlier window owns each overlap for the first {min(commit_steps, steps)} steps"
-                + (f"; ignored (no such window): {unused}" if unused else ""))
+                + (f"; ignored (no such window): {unused}" if unused else "")
+                + (f"; {dense_why}" if dense_why else ""))
         print(f"[MpiStepWindowedSampler] {info}")
 
         # Every stream as [video, *audio], time on dim 2 for video and audio_dim for audio.
@@ -1031,7 +1111,8 @@ class MpiStepWindowedSampler(MpiWindowedSampler):
                 started = _StartedSampler(sampler, seg_start, window_of(step_noise), histories[index])
                 with _window_positions(guiders[index], start), \
                         _window_keyframes(guiders[index], start, end, total, (a0, a1)), \
-                        _window_cache(guiders[index], caches[index]):
+                        _window_cache(guiders[index], caches[index]), \
+                        _dense_attention(dense):
                     result = guiders[index].sample(seg_noise, seg_samples, started, sigmas[step:step + 2],
                                                    denoise_mask=seg_mask, callback=None,
                                                    disable_pbar=True, seed=noise.seed)
@@ -1168,10 +1249,10 @@ class MpiChainedWindowSampler(MpiWindowedSampler):
         def frames(t):
             return latent_to_frames(t, grid, ratio, causal)
 
-        ceiling, source = window_frames, "set on the widget"
+        spatial = getattr(latent_format, "spacial_downscale_ratio", 8)
+        area = video.shape[-1] * video.shape[-2] * spatial * spatial
+        ceiling, source, usable = window_frames, "set on the widget", None
         if window_frames <= 0:
-            spatial = getattr(latent_format, "spacial_downscale_ratio", 8)
-            area = video.shape[-1] * video.shape[-2] * spatial * spatial
             usable, vram = usable_vram(guider.model_patcher.load_device)
             ceiling = auto_window_frames(area, usable, carry_frames, ltxv=causal)
             source = f"auto: {vram} at {area} px"
@@ -1182,16 +1263,19 @@ class MpiChainedWindowSampler(MpiWindowedSampler):
         spans = [(0, total)] if guides or looped else plan_chain(total, window, carry, grid)
         disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
         full_noise = noise.generate_noise(latent)
+        dense, dense_why = _sparse_decision([guider], len(spans) > 1, frames(total) * area, usable)
 
         if len(spans) == 1:
             info = (f"single pass: {total} latent frames ({frames(total)} video), "
                     + (LOOP_SINGLE_PASS if looped else
                        "LTXV guide frames are appended to this latent, and windows would cut them off"
                        if guides else f"at or under the {ceiling}-frame ceiling ({source})")
-                    + ", so nothing was chained")
+                    + ", so nothing was chained"
+                    + (f"; {dense_why}" if dense_why else ""))
             print(f"[MpiChainedWindowSampler] {info}")
-            out, out_denoised = self._sample_once(
-                guider, sampler, sigmas, latent, full_noise, noise.seed, disable_pbar)
+            with _dense_attention(dense):
+                out, out_denoised = self._sample_once(
+                    guider, sampler, sigmas, latent, full_noise, noise.seed, disable_pbar)
             return (out, out_denoised, info)
 
         noise_video, noise_rest = _split_av(full_noise)
@@ -1199,7 +1283,7 @@ class MpiChainedWindowSampler(MpiWindowedSampler):
         info = (f"{len(spans)} chained windows, each carrying {frames(carry)} video frames "
                 f"({carry} latent) of the one before. Clip is {frames(total)} video frames "
                 f"({total} latent). Ceiling {ceiling} frames ({source}). spans={spans} "
-                f"audio={audio_spans}")
+                f"audio={audio_spans}" + (f"; {dense_why}" if dense_why else ""))
         print(f"[MpiChainedWindowSampler] {info}")
 
         mask = latent.get("noise_mask", None)
@@ -1228,7 +1312,8 @@ class MpiChainedWindowSampler(MpiWindowedSampler):
             print(f"[MpiChainedWindowSampler] window {index + 1}/{len(spans)} latent frames "
                   f"{start}-{end}, first {held} carried")
             with _window_positions(guider, start), \
-                    _window_keyframes(guider, start, end, total, (a0, a1)):
+                    _window_keyframes(guider, start, end, total, (a0, a1)), \
+                    _dense_attention(dense):
                 result = guider.sample(
                     seg_noise, _rejoin_av(seg_v, seg_a), sampler, sigmas,
                     denoise_mask=seg_mask, callback=callback(index),

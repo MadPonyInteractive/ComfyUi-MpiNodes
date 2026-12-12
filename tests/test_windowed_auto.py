@@ -152,7 +152,75 @@ def test_ltxv_memory_binds_only_on_small_cards():
         prev = got
 
 
+class _SparsePatch:
+    """Stand-in for core's SparseAttnPatch: what `_sparse_patches` recognises."""
+    def __init__(self):
+        self.min_tokens = 4096
+
+    def dense_reason(self, *_):
+        return None
+
+    def reset(self):
+        pass
+
+
+def _sparse_guider(patch):
+    mp = types.SimpleNamespace(
+        callbacks={"on_cleanup": {"block_sparse_attention": [lambda model_patcher: patch.reset()],
+                                  "other": [lambda model_patcher: None]}},
+        load_device="cuda:0")
+    return types.SimpleNamespace(model_patcher=mp)
+
+
+def test_sparse_workspace_fits_what_ran_not_what_failed():
+    # MPI-1866, RTX PRO 6000 96 GB (94.2 GiB usable): 2K 328 frames in one pass ran;
+    # the 4K window of 205 frames asked 51.48 GiB and was refused.
+    assert sampler.sparse_attention_fits(328 * 1472 * 2560, 94.2 * GIB)
+    assert not sampler.sparse_attention_fits(205 * 2176 * 3840, 94.2 * GIB)
+    # RTX 5090 (30.7 GiB usable): the 5 s 2K pass (124 frames) ran clean.
+    assert sampler.sparse_attention_fits(124 * 1472 * 2560, 30.7 * GIB)
+    # The workspace rate matches the measured block: 205 4K frames -> ~51.5 GiB.
+    assert abs(205 * 2176 * 3840 * sampler.SPARSE_BYTES_PER_PX_FRAME / GIB - 51.5) < 0.6
+
+
+def test_windows_run_sparse_attention_dense_and_restore_it():
+    patch = _SparsePatch()
+    g = _sparse_guider(patch)
+    assert sampler._sparse_patches([g, g]) == [patch]
+    assert sampler._sparse_patches([types.SimpleNamespace(model_patcher=types.SimpleNamespace())]) == []
+    dense, why = sampler._sparse_decision([g], True, 0, None)
+    assert dense == [patch] and "windows" in why
+    with sampler._dense_attention(dense):
+        assert patch.min_tokens == float("inf")
+    assert patch.min_tokens == 4096
+    try:
+        with sampler._dense_attention(dense):
+            raise RuntimeError("oom")
+    except RuntimeError:
+        pass
+    assert patch.min_tokens == 4096
+
+
+def test_one_pass_keeps_sparse_attention_only_when_its_workspace_fits():
+    patch = _SparsePatch()
+    g = _sparse_guider(patch)
+    assert sampler._sparse_decision([g], False, 124 * 1472 * 2560, 30.7 * GIB) == ([], None)
+    dense, why = sampler._sparse_decision([g], False, 328 * 1472 * 2560, 30.7 * GIB)
+    assert dense == [patch] and "workspace" in why, why
+    # No usable given: read it from the card.
+    mm.get_free_memory = lambda dev: 30 * GIB
+    mm.current_loaded_models = []
+    sys.modules["comfy"].memory_management = types.SimpleNamespace(aimdo_enabled=False)
+    assert sampler._sparse_decision([g], False, 124 * 1472 * 2560, None) == ([], None)
+    # A model with no sparse attention is never touched.
+    plain = types.SimpleNamespace(model_patcher=types.SimpleNamespace(callbacks={}))
+    assert sampler._sparse_decision([plain], True, 10 ** 12, 1) == ([], None)
+
+
 if __name__ == "__main__":
+    test_sparse_workspace_fits_what_ran_not_what_failed()
+    test_windows_run_sparse_attention_dense_and_restore_it()
+    test_one_pass_keeps_sparse_attention_only_when_its_workspace_fits()
     test_never_above_what_ran_at_full_speed()
     test_h3_windows_only_for_memory()
     test_monotonic_and_floor()
