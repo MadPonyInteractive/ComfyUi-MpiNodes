@@ -1372,6 +1372,47 @@ class MpiImageFromBatchView:
         return (image[batch_index:batch_index + length],)
 
 
+def reflect_pad_indices(count, frames):
+    """The frame indices that carry a clip of `count` frames on to `frames`: back from its end without its last
+    frame again (n-2, n-3, ... 0, 1, ...), bouncing at each end. One frame repeats; `frames <= count` adds nothing."""
+    if count < 2:
+        return [0] * max(0, frames - count)
+    period = 2 * (count - 1)
+    out = []
+    for p in range(count, frames):
+        q = p % period
+        out.append(q if q < count else period - q)
+    return out
+
+
+class MpiImageReflectPad:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "frames": ("INT", {"default": 22, "min": 1, "max": 100000}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("images",)
+    CATEGORY = "MpiNodes/ImgOps"
+    DESCRIPTION = (
+        "Lengthen a clip to `frames` by playing it backwards from its end (its last frame is not shown twice), "
+        "bouncing again at its start if it must. A clip already that long comes out as it is. For padding a video "
+        "up to a model's frame grid: a held last frame let MiniMax H3 drift towards its reference picture's framing "
+        "over the frozen frames (Cubric Studio MPI-1765); moving frames keep it on the clip."
+    )
+    FUNCTION = "doit"
+
+    def doit(self, images, frames):
+        idx = reflect_pad_indices(images.shape[0], frames)
+        if not idx:
+            return (images,)
+        return (torch.cat([images, images[torch.tensor(idx, dtype=torch.long)]], dim=0),)
+
+
 class MpiImageScalePadColorChunked:
     @classmethod
     def INPUT_TYPES(cls):
