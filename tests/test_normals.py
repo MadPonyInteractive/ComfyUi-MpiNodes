@@ -56,7 +56,7 @@ def test_slim_load_and_forward():
     sd["points_head.output_blocks.4.weight"] = torch.zeros(1)  # a dropped head's key is ignored
     model = m.MoGe2Normal.from_state_dict(sd, {**CONFIG, "points_head": {}, "scale_head": {}})
     assert not model.training
-    n = model.infer(torch.rand(1, 3, 56, 84), resolution_level=0, use_fp16=False)
+    n, _ = model.infer(torch.rand(1, 3, 56, 84), resolution_level=0, use_fp16=False)
     assert n.shape == (1, 56, 84, 3)
     assert torch.allclose(n.norm(dim=-1), torch.ones(1, 56, 84), atol=1e-4)
     assert model.num_tokens(0) == 1200 and model.num_tokens(9) == 3600
@@ -78,7 +78,8 @@ def test_mask_head_paints_no_surface():
     assert model.mask_head is not None
     torch.nn.init.zeros_(model.mask_head.output_blocks[4].weight)
     torch.nn.init.constant_(model.mask_head.output_blocks[4].bias, -5.0)  # "no surface" everywhere
-    n = model.infer(torch.rand(1, 3, 56, 84), resolution_level=0, use_fp16=False)
+    n, surface = model.infer(torch.rand(1, 3, 56, 84), resolution_level=0, use_fp16=False)
+    assert (surface < 0.5).all()
     assert torch.equal(n, torch.tensor(m.FACING).expand(1, 56, 84, 3))
 
 
@@ -88,7 +89,21 @@ def test_old_file_without_mask_head_loads():
     sd = {k: v for k, v in m.MoGe2Normal(**CONFIG).state_dict().items() if not k.startswith("mask_head.")}
     model = m.MoGe2Normal.from_state_dict(sd, old)
     assert model.mask_head is None
-    assert model.infer(torch.rand(1, 3, 56, 84), resolution_level=0, use_fp16=False).shape == (1, 56, 84, 3)
+    n, surface = model.infer(torch.rand(1, 3, 56, 84), resolution_level=0, use_fp16=False)
+    assert n.shape == (1, 56, 84, 3) and surface is None
+
+
+def test_video_blends_the_sky_mask_over_frames():
+    torch.manual_seed(0)
+    model = m.MoGe2Normal.from_state_dict(dict(m.MoGe2Normal(**CONFIG).state_dict()), CONFIG)
+    torch.nn.init.zeros_(model.mask_head.output_blocks[4].weight)
+    torch.nn.init.constant_(model.mask_head.output_blocks[4].bias, -5.0)  # this frame alone: all sky
+    img = torch.rand(1, 3, 56, 84)
+    alone, s = model.infer(img, resolution_level=0, use_fp16=False)
+    assert (alone == torch.tensor(m.FACING)).all()
+    held, s2 = model.infer(img, resolution_level=0, use_fp16=False, prev_surface=torch.ones(1, 56, 84), follow=0.25)
+    assert torch.allclose(s2, 0.25 * s + 0.75)  # the last frame said surface: one frame of sky does not flip it
+    assert not (held == torch.tensor(m.FACING)).all(-1).any()
 
 
 if __name__ == "__main__":

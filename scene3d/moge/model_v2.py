@@ -174,7 +174,8 @@ class MoGe2Normal(nn.Module):
         return int(lo + (resolution_level / 9) * (hi - lo))
 
     def forward(self, image, num_tokens: int):
-        """image [B, 3, H, W] in 0..1 -> normals [B, H, W, 3], unit length."""
+        """image [B, 3, H, W] in 0..1 -> (normals [B, H, W, 3] unit length, unpainted; the chance each
+        pixel is a real surface [B, H, W], or None for a file without the mask head)."""
         b, _, h, w = image.shape
         aspect = w / h
         base_h, base_w = round((num_tokens / aspect) ** 0.5), round((num_tokens * aspect) ** 0.5)
@@ -188,13 +189,23 @@ class MoGe2Normal(nn.Module):
         normal = F.interpolate(self.normal_head(features)[-1], (h, w), mode="bilinear", align_corners=False)
         normal = F.normalize(normal.permute(0, 2, 3, 1), dim=-1)
         if self.mask_head is None:
-            return normal
+            return normal, None
         mask = F.interpolate(self.mask_head(features)[-1], (h, w), mode="bilinear", align_corners=False)
-        return paint_unmasked(normal, mask.squeeze(1).sigmoid() > 0.5)
+        return normal, mask.squeeze(1).sigmoid()
 
     @torch.inference_mode()
-    def infer(self, image, resolution_level: int = 9, use_fp16: bool = True):
-        """Upstream's `infer` for the normal alone: fp16 autocast, result in fp32."""
+    def infer(self, image, resolution_level: int = 9, use_fp16: bool = True, prev_surface=None, follow: float = 1.0):
+        """Upstream's `infer` for the normal alone: fp16 autocast, result in fp32, no-surface pixels
+        painted FACING. -> (normals [B, H, W, 3], surface chance [B, H, W] or None). On video pass the
+        previous frame's surface chance and follow < 1: the chance is blended over frames
+        (follow * this frame + (1 - follow) * the last) so the painted sky's outline holds still where
+        the mask head is unsure, at the cost of a few frames' lag after a cut."""
         with torch.autocast(device_type=image.device.type, dtype=torch.float16, enabled=use_fp16 and image.device.type == "cuda"):
-            normal = self.forward(image, self.num_tokens(resolution_level))
-        return normal.float()
+            normal, surface = self.forward(image, self.num_tokens(resolution_level))
+        normal = normal.float()
+        if surface is None:
+            return normal, None
+        surface = surface.float()
+        if prev_surface is not None:
+            surface = follow * surface + (1 - follow) * prev_surface
+        return paint_unmasked(normal, surface > 0.5), surface

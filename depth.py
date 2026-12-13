@@ -61,10 +61,20 @@ def _load_normal(name):
     return _NORMAL["model"]
 
 
-def _normal_frames(moge, frames, resolution_level, convention):
+MASK_FOLLOW = 0.25  # video: share of each frame's own sky mask in the blend (MPI-1793, alley clip: 0.63% -> 0.16% px flip per frame)
+
+
+def _normal_frames(moge, frames, resolution_level, convention, sky=None):
     """[N, 3, H, W] 0..1 on the model's device -> [N, 3, H, W] normal colours, one frame at a time
-    (a ViT-L pass at full tokens is the VRAM peak; a batch of 8 would be 8 of them)."""
-    return torch.cat([normal_rgb(moge.infer(f[None], resolution_level), convention) for f in frames])
+    (a ViT-L pass at full tokens is the VRAM peak; a batch of 8 would be 8 of them). `sky` is a dict
+    carried across a video's chunks so the sky mask blends over frames; None = each picture alone."""
+    out = []
+    for f in frames:
+        normal, surface = moge.infer(f[None], resolution_level, prev_surface=(sky or {}).get("surface"), follow=MASK_FOLLOW)
+        if sky is not None:
+            sky["surface"] = surface
+        out.append(normal_rgb(normal, convention))
+    return torch.cat(out)
 
 
 def _load(name):
@@ -297,10 +307,11 @@ class MpiNormalVideo:
         ffmpeg, w, h, fps = probe("MpiNormalVideo", path)
         total = _frame_estimate(ffmpeg, path, fps)
         pbar = comfy.utils.ProgressBar(total) if total else None
+        sky = {}
         with VideoStream("MpiNormalVideo", path, w, h, fps, filename_prefix) as vs, _OnDevice(moge) as device:
             while (chunk := vs.read(CHUNK)) is not None:
                 throw_exception_if_processing_interrupted()
-                vs.write(_normal_frames(moge, chunk.to(device), resolution_level, convention))
+                vs.write(_normal_frames(moge, chunk.to(device), resolution_level, convention, sky))
                 if pbar:
                     pbar.update_absolute(min(vs.written, total), total)
             result = vs.finish()
