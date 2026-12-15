@@ -32,7 +32,7 @@ class FakeQueue:
     @property
     def currently_running(self):
         now = self.timeline[min(self.tick, len(self.timeline) - 1)]
-        prompt = {"3": {"class_type": "UNETLoader"}, "9": {"class_type": "VAEDecode"}}
+        prompt = {"3": {"class_type": "UNETLoader"}, "5": {"class_type": "SamplerCustom"}, "9": {"class_type": "VAEDecode"}}
         return {} if now is None else {0: (1, now[0], prompt, {"client_id": now[1]}, [])}
 
     def get_history(self, prompt_id=None):
@@ -141,6 +141,95 @@ def test_cpu_engine_has_no_vram():
     p = mp.Probe("x", None, None, 5, 6)
     p.sample(None, 9, 4)
     assert p.peak == {"vram": None, "sys_ram": 9, "proc_ram": 6}
+
+
+def test_which_nodes_are_samplers():
+    # MPI-1960: only the node that runs the steps is judged.
+    for c in ("KSampler", "KSamplerAdvanced", "SamplerCustom", "SamplerCustomAdvanced", "MpiStepWindowedSampler",
+              "MpiWindowedSampler", "MpiLanPaintKSampler", "LTXVNormalizingSampler", "DramaBoxSampler"):
+        assert mp.is_sampler(c), c
+    for c in ("KSamplerSelect", "ModelSamplingSD3", "LTXVLatentUpsampler", "SamplerEulerAncestral",
+              "MpiVideoSamplingPreview", "UNETLoader", None):
+        assert not mp.is_sampler(c), c
+
+
+def _probe():
+    return mp.Probe("p1", "c1", 1, 1, 1, classes={"3": "UNETLoader", "5": "SamplerCustom"})
+
+
+def test_a_starved_sampler_is_reported_once_after_the_window():
+    # The RTX 5080 cliff: one Wan 2.2 step ran 29 min with the GPU waiting on the bus.
+    p = _probe()
+    t = 0.0
+    hits = []
+    while t <= mp.STARVED_S + 30:
+        hits.append(p.watch_busy(11, "5", now=t))
+        t += 1
+    found = [h for h in hits if h]
+    assert len(found) == 1, found
+    assert found[0]["node"] == "5" and found[0]["class_type"] == "SamplerCustom" and found[0]["gpu_busy"] == 11
+    assert hits.index(found[0]) >= mp.STARVED_S - 1   # never before the window has passed
+    assert p.report({}, {}, None)["starved"] == found[0]
+
+
+def test_a_busy_sampler_a_loader_and_a_short_dip_never_starve():
+    # A normal Wan 2.2 step on the 4060 Ti read 93-100 % busy, weights streaming in or not.
+    p = _probe()
+    for t in range(0, 400):
+        assert p.watch_busy(95, "5", now=float(t)) is None
+    # The weights loading in a loader node: idle, but not a sampler.
+    p = _probe()
+    for t in range(0, 400):
+        assert p.watch_busy(0, "3", now=float(t)) is None
+    # A sampler idle for a minute (the first step compiling), then busy: the mean stays up.
+    p = _probe()
+    for t in range(0, 400):
+        assert p.watch_busy(0 if t < 60 else 100, "5", now=float(t)) is None
+    assert p.report({}, {}, None)["starved"] is None
+
+
+def test_the_window_restarts_when_the_sampler_changes():
+    # Two passes (Wan 2.2's high and low noise): 100 s idle in each is not 200 s in one.
+    p = mp.Probe("p1", "c1", 1, 1, 1, classes={"5": "SamplerCustom", "6": "SamplerCustom"})
+    for t in range(0, 100):
+        assert p.watch_busy(5, "5", now=float(t)) is None
+    for t in range(100, 200):
+        assert p.watch_busy(5, "6", now=float(t)) is None
+
+
+def test_the_loop_sends_starved_live_to_the_queuing_client():
+    ok = {"status": {"status_str": "success", "messages": []}}
+    clock = {"t": 0.0}
+    real_monotonic = mp.time.monotonic
+    real_reader = mp._gpu_busy_reader
+    mp.time.monotonic = lambda: clock["t"]
+    mp._gpu_busy_reader = lambda dev: (lambda: 8)
+    passes = int(mp.STARVED_S / 5) + 10
+    queue = FakeQueue([("p1", "c1")] * passes + [None, None], {"p1": ok})
+    server = FakeServer(queue, ["5"] * passes + [None])
+    mp._gpu = lambda: ("dev", 24 << 30, "Fake GPU")
+    mp._vram_used = lambda dev, total: 1
+    mp._sys_ram_used = lambda: 1
+    mp._proc_ram = lambda proc: 1
+
+    def sleep(_s):
+        clock["t"] += 5
+        queue.tick += 1
+        if queue.tick >= len(queue.timeline):
+            raise _Stop()
+    mp.time.sleep = sleep
+    try:
+        mp._loop(server)
+    except _Stop:
+        pass
+    finally:
+        mp.time.monotonic = real_monotonic
+        mp._gpu_busy_reader = real_reader
+    events = [e for e, _, _ in server.sent]
+    assert events == ["mpi.memory_starved", "mpi.memory_peak"], events
+    starved = server.sent[0]
+    assert starved[2] == "c1" and starved[1]["prompt_id"] == "p1" and starved[1]["node"] == "5"
+    assert server.sent[1][1]["starved"]["node"] == "5"
 
 
 if __name__ == "__main__":

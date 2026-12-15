@@ -10,19 +10,72 @@ MPI-1464): a sample is charged to the node executing when it was taken. One job 
 loading the weights from making the frames: on MiniMax H3 the load peak sat above every clip up
 to 1664x960 x 4 s, so the frames' growth never showed. Per node, each stage is its own line.
 
+It also watches how busy the GPU is while a sampler node runs (Cubric Studio MPI-1960). Under
+dynamic VRAM a clip too big for the card does not always run out of memory: its activations
+push the weights out and every step streams them back, so one step takes minutes and the GPU
+waits on the bus. A normal step keeps the GPU 93-100 % busy even while weights stream in
+(RTX 4060 Ti, Wan 2.2 at 1280x720); the cliff ran it ~11 % in spikes (MiniMax H3 at 2K, 12 GB),
+and Wan 2.2 at 12 s 1280x720 on an RTX 5080 took 29 min for one step that should take ~3. A
+sampler starved that long sends `mpi.memory_starved` once, while it runs, so the app can stop
+it and treat it as out of memory. Shared GPU memory is NOT the signal: dynamic VRAM staging
+holds ~27 GB there in every job.
+
 No node: it runs for every prompt, so a benchmark and an ordinary job are measured the same way.
 The Pod wrapper relays every text frame, so the same message reaches the app from a Pod.
 """
+import collections
 import threading
 import time
 
 import psutil
 
 EVENT = "mpi.memory_peak"
+STARVED_EVENT = "mpi.memory_starved"
 SAMPLE_S = 0.25   # a VAE decode spike lasts seconds; a quarter second catches it
 IDLE_S = 0.5      # how often an idle engine checks for a new prompt
+STARVED_S = 120   # a sampler this long below STARVED_PCT busy is on the cliff, not loading
+STARVED_PCT = 30
 
 _started = False
+
+
+def is_sampler(class_type):
+    """A node that runs the denoising steps (KSampler, SamplerCustom(Advanced), MpiStepWindowedSampler...).
+    Not a sampler picker (KSamplerSelect), a model-sampling patch, or a latent upsampler."""
+    c = class_type or ""
+    return (c.endswith("Sampler") or c.startswith("SamplerCustom")
+            or (c.startswith("KSampler") and not c.endswith("Select")))
+
+
+def _gpu_busy_reader(dev):
+    """A function giving the GPU's busy % now (NVML, nvidia-ml-py ships in the engine), or None."""
+    if dev is None or getattr(dev, "type", None) != "cuda":
+        return None
+    try:
+        import pynvml  # type: ignore
+        import torch  # type: ignore
+        pynvml.nvmlInit()
+        # NVML numbers GPUs its own way (CUDA_VISIBLE_DEVICES does not apply), so match the bus:
+        # reading the wrong, idle card would call every job starved.
+        props = torch.cuda.get_device_properties(dev)
+        bus = getattr(props, "pci_bus_id", None)
+        if bus is not None:
+            dom, slot = getattr(props, "pci_domain_id", 0), getattr(props, "pci_device_id", 0)
+            handle = pynvml.nvmlDeviceGetHandleByPciBusId(f"{dom:08x}:{bus:02x}:{slot:02x}.0".encode())
+        elif pynvml.nvmlDeviceGetCount() == 1:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        else:
+            return None
+        pynvml.nvmlDeviceGetUtilizationRates(handle)
+    except Exception:
+        return None
+
+    def read():
+        try:
+            return int(pynvml.nvmlDeviceGetUtilizationRates(handle).gpu)
+        except Exception:
+            return None
+    return read
 
 
 def _gpu():
@@ -67,6 +120,34 @@ class Probe:
         self.start = {"vram": vram_used, "sys_ram": sys_ram, "proc_ram": proc_ram}
         self.peak = dict(self.start)
         self.samples = 0
+        self._busy = collections.deque()   # (time, busy %) while the current sampler node runs
+        self._busy_node = None
+        self.starved = None                # set once: {"node", "class_type", "seconds", "gpu_busy"}
+
+    def watch_busy(self, busy, node, now=None):
+        """Feed one GPU busy % reading. Returns the starved record the first time the running
+        sampler node has spent STARVED_S below STARVED_PCT on average, else None."""
+        if self.starved is not None or busy is None or node is None or not is_sampler(self.classes.get(node)):
+            self._busy.clear()
+            self._busy_node = None
+            return None
+        now = time.monotonic() if now is None else now
+        if node != self._busy_node:
+            self._busy.clear()
+            self._busy_node = node
+        self._busy.append((now, busy))
+        while self._busy and now - self._busy[0][0] > STARVED_S:
+            self._busy.popleft()
+        # The window must have spanned STARVED_S of this node's run: a node that just started
+        # (weights loading, the first step compiling) has not had the time to be judged.
+        if now - self._busy[0][0] < STARVED_S - SAMPLE_S * 4:
+            return None
+        mean = sum(b for _, b in self._busy) / len(self._busy)
+        if mean >= STARVED_PCT:
+            return None
+        self.starved = {"node": node, "class_type": self.classes.get(node),
+                        "seconds": round(now - self.t0, 1), "gpu_busy": round(mean, 1)}
+        return self.starved
 
     def sample(self, vram_used, sys_ram, proc_ram, node=None):
         self.samples += 1
@@ -93,6 +174,7 @@ class Probe:
             "stages": [{"node": n, "class_type": self.classes.get(n), "proc_ram": v} for n, v in self.stages.items()],
             "totals": totals,
             "gpu": gpu_name,
+            "starved": self.starved,
         }
 
 
@@ -111,6 +193,7 @@ def _running(queue):
 def _loop(server):
     proc = psutil.Process()
     dev, vram_total, gpu_name = _gpu()
+    gpu_busy = _gpu_busy_reader(dev)
     totals = {"ram": int(psutil.virtual_memory().total), "vram": vram_total}
 
     def read():
@@ -130,7 +213,12 @@ def _loop(server):
         if cur is not None:
             # ComfyUI sets this as each node starts executing (execution.py), None between prompts.
             node = getattr(server, "last_node_id", None)
-            cur.sample(*read(), node=None if node is None else str(node))
+            node = None if node is None else str(node)
+            cur.sample(*read(), node=node)
+            if gpu_busy is not None:
+                starved = cur.watch_busy(gpu_busy(), node)
+                if starved is not None:
+                    server.send_sync(STARVED_EVENT, {"prompt_id": cur.prompt_id, **starved}, cur.client_id)
         time.sleep(SAMPLE_S if cur is not None else IDLE_S)
 
 

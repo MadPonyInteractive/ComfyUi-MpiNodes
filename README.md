@@ -352,7 +352,9 @@ Ported from ComfyUI-KJNodes (GPL-3.0) and color-matcher with unchanged inputs, s
 system's RAM and the GPU's memory every 0.25 s, and when the prompt ends it sends one
 `mpi.memory_peak` websocket message to the client that queued it: the start and peak of each, the
 prompt's outcome, and the machine's totals. Cubric Studio uses it to work out the longest clip each
-model can make on that machine.
+model can make on that machine. While a sampler node runs it also reads the GPU's busy % (NVML);
+if that averages under 30 % for 120 s it sends `mpi.memory_starved` once, during the run: the clip
+is too big for the card and every step streams the weights back instead of running out of memory.
 
 ---
 
