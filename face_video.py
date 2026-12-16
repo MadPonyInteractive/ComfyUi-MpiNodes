@@ -86,11 +86,11 @@ class MpiFaceTrackCropVideo(MpiFaceTrackCrop):
     )
 
     def doit(self, video, face_mask, size, zoom, scale, top_cut, hard_cut, mouth_mask=None, mouth_track=None,
-             face_track=None, force_rate=0.0):
+             face_track=None, force_rate=0.0, ear_track=None):
         tag = "MpiFaceTrackCropVideo"
         return super().doit(None, face_mask, size, zoom, scale, top_cut, hard_cut, mouth_mask, mouth_track,
                             frames=iter_frames(tag, video, force_rate=force_rate), src_size=_size_of(tag, video),
-                            face_track=face_track)
+                            face_track=face_track, ear_track=ear_track)
 
 
 class MpiFaceTrackPasteVideo:

@@ -12,6 +12,7 @@ _GRADE_FRAMES = 3
 _LIPS_FREE_GROW = 40  # px at a 512 crop: the bench's lips-free guide mask (MPI-538 fix A4)
 _LIPS_MIN_SHARE = 0.1  # a mouth-mask blob under this share of the biggest is a speck, not lip (an open mouth's two lips stay)
 _LIPS_MAX_SHARE = 0.15  # a mouth-track object bigger than this share of the face box is a face/beard/jaw, not lips (lips 0.01-0.06)
+_EAR_MAX_SHARE = 0.25  # an ear-track object bigger than this share of the face box is a head or hair, not an ear
 
 
 def _box(m):
@@ -137,6 +138,37 @@ def _lips_of_objects(objs, box):
     return out
 
 
+def _ears_of_objects(objs, box, lips):
+    """The ears among one frame's 'ear' track objects (k, H, W): every object no bigger than _EAR_MAX_SHARE of the
+    face box, centred no further than half a face beside it and between its top and just below its bottom, and not
+    touching the lips (a jaw or mouth taken for an ear would put the mouth back to the source). An ear sits on
+    SAM3 'face''s outline at the height of the nose and lips, so on a near profile the lower-face mask (the face from
+    the cut down, grown) took it in and the ear was re-made on every frame (MPI-1975, ACP tests flowLipSync_002)."""
+    x0, y0, x1, y1 = box
+    fw, fh = x1 - x0 + 1, y1 - y0 + 1
+    out = torch.zeros(objs.shape[1:], dtype=torch.bool)
+    for o in objs:
+        px = int(o.sum())
+        if px < _MIN_PX or px > _EAR_MAX_SHARE * fw * fh or bool((o & lips).any()):
+            continue
+        bx0, by0, bx1, by1 = _box(o)
+        cx, cy = (bx0 + bx1) / 2, (by0 + by1) / 2
+        if x0 - 0.5 * fw <= cx <= x1 + 0.5 * fw and y0 <= cy <= y1 + 0.2 * fh:
+            out |= o
+    return out
+
+
+def _cut_ears(m, ears, lips, grow):
+    """m (a grown lower-face mask, 0/1 float) with the ears grown by `grow` px taken out, the lips never: the paste
+    feathers the mask's edge, so an ear cut to its own outline would still be half blended."""
+    if not bool(ears.any()):
+        return m
+    out = _dilate(ears.float(), grow) > 0
+    if bool(lips.any()):
+        out &= ~(_dilate(lips.float(), grow) > 0)
+    return m.masked_fill(out, 0.0)
+
+
 def _follow_face(objects, n, h, w, held=None):
     """One face per frame from the 'face' track's objects (a (n, k, H, W) tensor or a callable frame -> (k, H, W)):
     the first face found, then the same object for as long as SAM3 holds it. SAM3 never hands an id back, so a face
@@ -194,7 +226,7 @@ def _resample(m, x0, y0, sw, sh, size):
     return F.grid_sample(m[None, None], grid, mode="bilinear", padding_mode="zeros", align_corners=False)[0, 0]
 
 
-def _small_square_masks(face, lips, has_face, cut, x0, y0, sw, sh, grow, hard_cut, lips_grow, size):
+def _small_square_masks(face, lips, has_face, cut, x0, y0, sw, sh, grow, hard_cut, lips_grow, size, ears=None):
     """track_crop's mask and lips mask for one frame when the masks are a smaller copy of the clip: the square
     (x0, y0, sw, sh) is in the masks' pixels and may fall between them, so it is resampled, not sliced. Grown only
     around the square, as the full-size path grows only inside it."""
@@ -211,6 +243,8 @@ def _small_square_masks(face, lips, has_face, cut, x0, y0, sw, sh, grow, hard_cu
     m = _dilate(fm[ry0:ry1, rx0:rx1].float(), grow)
     if hard_cut:
         m[:max(0, int(round(cut - ry0 - grow / 2)))] = 0
+    if ears is not None:
+        m = _cut_ears(m, ears[ry0:ry1, rx0:rx1], lips[ry0:ry1, rx0:rx1], max(1, grow // 2))
     lc = lips[ry0:ry1, rx0:rx1].float()
     if bool(lc.any()):
         lc = _dilate(lc, lips_grow)
@@ -220,7 +254,7 @@ def _small_square_masks(face, lips, has_face, cut, x0, y0, sw, sh, grow, hard_cu
 
 
 def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.9, top_cut=0.35, hard_cut=False,
-               mouth_objects=None, frames=None, src_size=None, face_objects=None):
+               mouth_objects=None, frames=None, src_size=None, face_objects=None, ear_objects=None):
     """Per frame: a square around the face (box smoothed over 7 frames so the crop does not shake), scaled to
     size x size, and the lower-face mask in the same space.
 
@@ -240,6 +274,8 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
     terms, from the frames that have lips; with no lips anywhere the cut sits half way down the face.
     face_objects (instead of face_mask's pixels): the face track's objects, like mouth_objects; the face is followed
     across SAM3's id changes (_follow_face).
+    ear_objects (like mouth_objects): SAM3 'ear' objects; the ears beside this face (_ears_of_objects), grown by half
+    the mask's grow, are taken out of the mask after it is grown, so a near profile's ear stays the source's.
     A frame with no face but with lips where the nearest face's lips were (within half a face) takes that face moved
     with the lips: SAM3 'face' found no face on H1's smiling profile, frames 109-121, while the mouth track still had
     her lips (MPI-538). Frames with no face and no such lips get an empty mask and an interpolated crop.
@@ -344,6 +380,16 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
     ox = np.clip(np.round(cx - sides / 2), 0, W - sides).astype(int)
     oy = np.clip(np.round(cy - sides / 2), 0, H - sides).astype(int)
 
+    def ears_at(i):  # this frame's ears beside its face (mask pixels), or None: no ear track, or no face here
+        if ear_objects is None or fb[i] is None:
+            return None
+        objs = ear_objects(i) if callable(ear_objects) else ear_objects[i]
+        if not objs.shape[0]:
+            return None
+        lips = lips_of.get(i)
+        return _ears_of_objects(_masks(objs, objs.shape[0], h, w), fb[i],
+                                lips if lips is not None else torch.zeros(h, w, dtype=torch.bool))
+
     crops, masks, lipc = [], [], []
     for chunk in frames:
         for f in chunk[..., :3].float().cpu():
@@ -363,7 +409,7 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
         if not same:
             m, lc = _small_square_masks(face[i], lips_of.get(i), fb[i] is not None, cut_sm[i], x / kx, y / ky,
                                         s / kx, s / ky, max(1, round(growf[i] / kx)), hard_cut,
-                                        max(1, round(_LIPS_FREE_GROW * s / 512 / kx)), size)
+                                        max(1, round(_LIPS_FREE_GROW * s / 512 / kx)), size, ears_at(i))
             lipc.append(lc)
             masks.append(m)
             continue
@@ -381,6 +427,9 @@ def track_crop(images, face_mask, mouth_mask=None, size=512, zoom=True, scale=1.
             m = _dilate(fm[y:y + s, x:x + s].float(), growf[i])
             if hard_cut:
                 m[:max(0, int(round(cut - y - growf[i] / 2)))] = 0
+            ears = ears_at(i)
+            if ears is not None:
+                m = _cut_ears(m, ears[y:y + s, x:x + s], lips[y:y + s, x:x + s], max(1, int(growf[i]) // 2))
             lc = lips[y:y + s, x:x + s].float()
             if bool(lc.any()):
                 lc = _dilate(lc, max(1, round(_LIPS_FREE_GROW * s / 512)))
@@ -590,6 +639,7 @@ class MpiFaceTrackCrop:
                 "mouth_mask": ("MASK", {"tooltip": "SAM3 'mouth, lips and jaw' (any number of objects): its pixels inside the face count as lips."}),
                 "mouth_track": ("SAM3_TRACK_DATA", {"tooltip": "SAM3 'mouth, lips and jaw' track itself (wins over mouth_mask): the lips are picked object by object, so a whole-face or beard object is not taken for lips and lips below the face box still count."}),
                 "face_track": ("SAM3_TRACK_DATA", {"tooltip": "SAM3 'face' track itself (wins over face_mask): the face is followed when SAM3 loses it and finds it again under a new object id, where face_mask's one object goes empty."}),
+                "ear_track": ("SAM3_TRACK_DATA", {"tooltip": "SAM3 'ear' track: the ears beside the face are taken out of the mask (grown a little), so a face in profile keeps its own ear instead of a re-made one that moves."}),
             },
         }
 
@@ -598,7 +648,8 @@ class MpiFaceTrackCrop:
     CATEGORY = "MpiNodes/ImgOps"
     DESCRIPTION = (
         "A square crop that follows a tracked face through a video (smoothed so it does not shake), scaled to one "
-        "size, plus the lower-face mask in the same space: the face from a cut line down, plus the lips, grown. "
+        "size, plus the lower-face mask in the same space: the face from a cut line down, plus the lips, grown, less "
+        "the ears (ear_track). "
         "For re-making only the mouth of a clip (lipsync); MpiFaceTrackPaste puts the result back. lips_free: 1 "
         "everywhere but the lips (grown), the attention mask for source frames fed as guide keyframes."
     )
@@ -616,12 +667,14 @@ class MpiFaceTrackCrop:
         return lambda i: unpack_masks(packed[i:i + 1])[0].cpu()
 
     def doit(self, images, face_mask, size, zoom, scale, top_cut, hard_cut, mouth_mask=None, mouth_track=None,
-             frames=None, src_size=None, face_track=None):
+             frames=None, src_size=None, face_track=None, ear_track=None):
         n = (images if images is not None else face_mask).shape[0]
         objects = self._objects(mouth_track, n) if mouth_track is not None else None
         faces = self._objects(face_track, n) if face_track is not None else None
+        ears = self._objects(ear_track, n) if ear_track is not None else None
         return track_crop(images, face_mask, None if objects is not None else mouth_mask, size, zoom, scale, top_cut,
-                          hard_cut, mouth_objects=objects, frames=frames, src_size=src_size, face_objects=faces)
+                          hard_cut, mouth_objects=objects, frames=frames, src_size=src_size, face_objects=faces,
+                          ear_objects=ears)
 
 
 class MpiFaceTrackPaste:

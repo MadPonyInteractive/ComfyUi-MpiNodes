@@ -270,6 +270,71 @@ def test_lips_far_from_the_face_do_not_bring_it_back():
     assert all(float(m[i].sum()) == 0 for i in range(6, N))
 
 
+def _profile(k=1):
+    """A near-profile face at scale k: a wide face box, the lips at its front (right), the ear at its back (left)
+    level with the nose and mouth, i.e. under the mask's cut. Returns face, lips, ear (N, H*k, W*k)."""
+    face = torch.zeros(N, H * k, W * k)
+    lips, ear = torch.zeros_like(face), torch.zeros_like(face)
+    for i in range(N):
+        x0, y0 = (60 + 2 * i) * k, 40 * k
+        face[i, y0:y0 + 80 * k, x0:x0 + 90 * k] = 1
+        lips[i, y0 + 56 * k:y0 + 64 * k, x0 + 70 * k:x0 + 88 * k] = 1
+        ear[i, y0 + 36 * k:y0 + 60 * k, x0 + 8 * k:x0 + 22 * k] = 1
+    return face, lips, ear
+
+
+def _at(mask, info, i, x, y, size=128):
+    """The crop mask's value at frame i's clip pixel (x, y)."""
+    (ox, oy), s = info["origins"][i], info["sides"][i]
+    return float(mask[i, int((y - oy) * size / s), int((x - ox) * size / s)])
+
+
+def test_the_ear_of_a_profile_face_is_taken_out_of_the_mask():
+    # ACP tests flowLipSync_002 (MPI-1975): an old man in near profile, his ear re-made and moving on every frame
+    img, _, _ = _clip()
+    face, lips, ear = _profile()
+    _, a, info, _ = track_crop(img, face, size=128, zoom=False, mouth_objects=lips[:, None] > 0.5)
+    _, b, info_b, _ = track_crop(img, face, size=128, zoom=False, mouth_objects=lips[:, None] > 0.5,
+                                 ear_objects=ear[:, None] > 0.5)
+    assert info == info_b
+    for i in range(N):
+        x0 = 60 + 2 * i
+        assert _at(a, info, i, x0 + 15, 40 + 48) == 1.0  # today: the ear is in the mask
+        assert _at(b, info, i, x0 + 15, 40 + 48) == 0.0  # the ear's centre is the source's
+        assert _at(b, info, i, x0 + 5, 40 + 48) == 0.0  # and its grown edge, so the feather stays off it
+        assert _at(b, info, i, x0 + 79, 40 + 60) == 1.0  # the lips are still re-made
+        assert _at(b, info, i, x0 + 50, 40 + 70) == 1.0  # and the jaw between them
+    assert float(b.sum()) < float(a.sum())
+
+
+def test_an_ear_object_on_the_lips_or_the_whole_head_is_not_taken():
+    img, _, _ = _clip()
+    face, lips, _ = _profile()
+    mouth = lips[:, None] > 0.5
+    _, a, _, _ = track_crop(img, face, size=128, zoom=False, mouth_objects=mouth)
+    head = face.clone()
+    head[:, 30:130, 50:170] = 1  # the whole head taken for an ear
+    on_lips = torch.zeros_like(lips)
+    on_lips[:, 90:110, 120:160] = 1  # a jaw/mouth blob over the lips taken for an ear
+    _, b, _, _ = track_crop(img, face, size=128, zoom=False, mouth_objects=mouth,
+                            ear_objects=torch.stack([head, on_lips], 1) > 0.5)
+    assert torch.equal(a, b)
+
+
+def test_the_ear_is_cut_on_a_smaller_copy_too():
+    # Lip Sync finds the face on a copy no wider than 1920 and cuts the squares from the file (MPI-538, MPI-1829)
+    face2, lips2, ear2 = _profile(2)
+    img2 = torch.rand(N, H * 2, W * 2, 3)
+    face, lips, ear = _profile()
+    _, b, info, _ = track_crop(None, face, size=128, zoom=False, mouth_objects=lips[:, None] > 0.5,
+                               ear_objects=ear[:, None] > 0.5, frames=(img2[i:i + 4] for i in range(0, N, 4)),
+                               src_size=(W * 2, H * 2))
+    for i in range(N):
+        x0 = (60 + 2 * i) * 2
+        assert _at(b, info, i, x0 + 30, 80 + 96) == 0.0  # the ear, in the file's pixels
+        assert _at(b, info, i, x0 + 158, 80 + 120) == 1.0  # the lips
+
+
 def test_no_face_raises():
     img, face, lips = _clip()
     try:
