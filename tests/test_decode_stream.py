@@ -147,6 +147,19 @@ def test_num_frames_cuts_and_keeps_the_audio_to_the_picture():
 
 
 @torch.no_grad()
+def test_start_frame_drops_a_lead_in_like_image_range():
+    # Video Edit: VAE Decode -> Image Range From Batch (start_index = the lead-in, num_frames) -> Mpi Save Video.
+    # 17 frames dropped is more than one decoded chunk, so the skip spans parts (Cubric Studio MPI-1986).
+    z = latent(12, seed=11, hw=(8, 8))
+    whole = MODEL.decode(z.clone())[0].permute(1, 2, 3, 0).contiguous()
+    for start, num in ((17, 20), (17, 0), (3, 5)):
+        ref = read_frames(save_ref(whole[start:start + num] if num else whole[start:], 24.0, "lead_ref"))
+        got = read_frames(ds.MpiDecodeSaveVideo().doit({"samples": z}, FakeVAE(MODEL), 24.0, "lead",
+                                                       start_frame=start, num_frames=num)["result"][0])
+        assert got.shape == ref.shape and np.array_equal(got, ref), (start, num, got.shape, ref.shape)
+
+
+@torch.no_grad()
 def test_a_vae_without_a_stream_path_still_writes_the_same_file():
     z = latent(7, seed=9, hw=(8, 8))
     fake = FakeVAE(WholeOnlyModel(MODEL))

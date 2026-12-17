@@ -135,6 +135,8 @@ class MpiDecodeSaveVideo:
                 "audio": ("AUDIO",),
                 "num_frames": ("INT", {"default": 0, "min": 0, "max": 100000,
                                        "tooltip": "Keep only the first N frames (0 = all). Decoding stops there. Replaces Image Range From Batch after a padded decode."}),
+                "start_frame": ("INT", {"default": 0, "min": 0, "max": 100000,
+                                        "tooltip": "Drop the frames before this one (a lead-in), then keep `num_frames` from here: Image Range From Batch's start_index."}),
             },
         }
 
@@ -152,7 +154,7 @@ class MpiDecodeSaveVideo:
     )
     FUNCTION = "doit"
 
-    def doit(self, samples, vae, fps, filename_prefix="MpiVideo", use_audio=True, audio=None, num_frames=0):
+    def doit(self, samples, vae, fps, filename_prefix="MpiVideo", use_audio=True, audio=None, num_frames=0, start_frame=0):
         import contextlib
         import threading
 
@@ -186,7 +188,8 @@ class MpiDecodeSaveVideo:
                     images = images.reshape(-1, *images.shape[-3:])
                 total, h, w = images.shape[0], images.shape[1], images.shape[2]
                 parts = (images[i:i + 8] for i in range(0, total, 8))
-            n_out = min(total, num_frames) if num_frames and num_frames > 0 else total
+            skip = min(max(0, start_frame or 0), total)
+            n_out = min(total - skip, num_frames) if num_frames and num_frames > 0 else total - skip
 
             out_dir = folder_paths.get_output_directory()
             full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(filename_prefix, out_dir, w, h)
@@ -210,6 +213,11 @@ class MpiDecodeSaveVideo:
                 try:
                     for part in parts:
                         mm.throw_exception_if_processing_interrupted()
+                        if skip:
+                            dropped = min(skip, part.shape[0])
+                            part, skip = part[dropped:], skip - dropped
+                            if part.shape[0] == 0:
+                                continue
                         part = part[: n_out - written, ..., :3]
                         data = part.clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8).cpu().contiguous().numpy()
                         proc.stdin.write(data.tobytes())

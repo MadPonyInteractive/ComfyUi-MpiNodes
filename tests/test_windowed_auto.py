@@ -217,6 +217,24 @@ def test_one_pass_keeps_sparse_attention_only_when_its_workspace_fits():
     assert sampler._sparse_decision([plain], True, 10 ** 12, 1) == ([], None)
 
 
+def test_h3_references_leave_room_in_the_budget():
+    # Video Edit 960 (MPI-1986): a 260-frame 960x1664 refine on 16 GB (14.8 GiB usable) carrying its source clip
+    # as a reference planned ONE pass on its own px-frames and ran out of memory. The reference rides in every
+    # pass, so it comes off the budget first.
+    P960 = 960 * 1664
+    alone = sampler.auto_window_frames(P960, 14.8 * GIB)
+    assert alone >= 259, alone  # the 2026-12-16 run planned a 260-frame ceiling
+    ref = torch.zeros(1, 192, 37, 52, 30)  # 124 source frames, 37 latents at the output size / 32
+    guider = types.SimpleNamespace(original_conds={"positive": [{"minimax_refs": [{"latent": ref}, {"tag": "image"}]}],
+                                                   "negative": [{"minimax_refs": [{"latent": ref}]}]})
+    refs = sampler.h3_ref_px_frames(guider, 124 / 37, 32)
+    assert abs(refs - 37 * 52 * 30 * (124 / 37) * 1024) < 2, refs  # one cond counted, not both
+    held = sampler.auto_window_frames(P960, 14.8 * GIB, ref_px_frames=refs)
+    assert held < 260 and held < alone - 100, (held, alone)
+    assert sampler.auto_window_frames(P960, 14.8 * GIB, ref_px_frames=10 ** 12) == 1  # nothing left: the floor
+    assert sampler.h3_ref_px_frames(types.SimpleNamespace(original_conds={"positive": [{}]}), 3.4, 32) == 0
+
+
 if __name__ == "__main__":
     test_sparse_workspace_fits_what_ran_not_what_failed()
     test_windows_run_sparse_attention_dense_and_restore_it()
@@ -228,4 +246,5 @@ if __name__ == "__main__":
     test_ltxv_memory_binds_only_on_small_cards()
     test_usable_vram_counts_evictable_models_on_the_same_device()
     test_usable_vram_counts_dynamic_vram_pages_whole()
+    test_h3_references_leave_room_in_the_budget()
     print("ok")

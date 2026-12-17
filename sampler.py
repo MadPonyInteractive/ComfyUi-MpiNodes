@@ -108,16 +108,40 @@ LTXV_FASTEST_PX_FRAMES = 200e6
 LTXV_PX_FRAMES_PER_GIB = 0.9 * 75e6
 
 
-def auto_window_frames(area, usable, overlap_frames=17, ltxv=False):
+def auto_window_frames(area, usable, overlap_frames=17, ltxv=False, ref_px_frames=0):
     """Window ceiling in VIDEO frames for `area` output pixels (width * height of
     the latent being sampled) on an engine with `usable` bytes of VRAM. H3: the
-    most the card holds at full speed. `ltxv`: LTX's measured constants, and its
+    most the card holds at full speed, less the H3 reference tokens every pass
+    carries whole (`ref_px_frames`). `ltxv`: LTX's measured constants, and its
     fastest size if that is less."""
     if not ltxv:
-        return max(1, int(max(0.0, usable / GIB - FIXED_GIB) * PX_FRAMES_PER_GIB / max(1, area)))
+        budget = max(0.0, usable / GIB - FIXED_GIB) * PX_FRAMES_PER_GIB - ref_px_frames
+        return max(1, int(max(0.0, budget) / max(1, area)))
     holds = max(0.0, usable / GIB - FIXED_GIB) * LTXV_PX_FRAMES_PER_GIB / max(1, area)
     fastest = max(LTXV_FASTEST_PX_FRAMES / max(1, area), MIN_OVERLAPS * overlap_frames)
     return max(1, int(min(holds, fastest)))
+
+
+def h3_ref_px_frames(guider, frames_per_latent, spatial):
+    """Pixel-frames of the H3 reference latents (`minimax_refs`, from MiniMaxH3References /
+    MpiH3References) the conditioning carries. They ride in EVERY pass and every window
+    whole, beside the frames being sampled, so they are a fixed cost the window budget
+    must leave room for. Video Edit's refine carries the source clip: a 960x1664 film of
+    260 frames planned ONE pass on a 16 GB card because only its own 415 M px-frames were
+    counted, then ran out of memory at 14.3 GiB (Cubric Studio MPI-1986). Counted as the
+    target is: latent tokens x the clip's video frames per latent x the spatial ratio
+    squared."""
+    for conds in (getattr(guider, "original_conds", None) or {}).values():
+        total = 0
+        for c in conds or []:
+            refs = c.get("minimax_refs") if isinstance(c, dict) else None
+            for r in refs or []:
+                lat = r.get("latent") if isinstance(r, dict) else None
+                if lat is not None and lat.ndim == 5:
+                    total += lat.shape[2] * lat.shape[3] * lat.shape[4]
+        if total:
+            return int(total * frames_per_latent * spatial * spatial)  # one cond's blocks: they ride once
+    return 0
 
 
 def _aimdo_vram():
@@ -690,8 +714,10 @@ class MpiWindowedSampler:
         ceiling, source, usable = window_frames, "set on the widget", None
         if window_frames <= 0:
             usable, vram = usable_vram(guider.model_patcher.load_device)
-            ceiling = auto_window_frames(area, usable, overlap_frames, ltxv=causal)
-            source = f"auto: {vram} at {area} px"
+            refs = 0 if causal else h3_ref_px_frames(
+                guider, latent_to_frames(total, grid, ratio, causal) / max(1, total), spatial)
+            ceiling = auto_window_frames(area, usable, overlap_frames, ltxv=causal, ref_px_frames=refs)
+            source = f"auto: {vram} at {area} px" + (f", less {refs / 1e6:.0f} M px-frames of references" if refs else "")
         window = max(1, frames_to_latent(ceiling, grid, ratio, total, causal))
         overlap = frames_to_latent(overlap_frames, grid, ratio, max(0, window - 1), causal)
 
@@ -1027,8 +1053,10 @@ class MpiStepWindowedSampler(MpiWindowedSampler):
         ceiling, source, usable = window_frames, "set on the widget", None
         if window_frames <= 0:
             usable, vram = usable_vram(guider.model_patcher.load_device)
-            ceiling = auto_window_frames(area, usable, overlap_frames, ltxv=causal)
-            source = f"auto: {vram} at {area} px"
+            refs = 0 if causal else h3_ref_px_frames(
+                guider, latent_to_frames(total, grid, ratio, causal) / max(1, total), spatial)
+            ceiling = auto_window_frames(area, usable, overlap_frames, ltxv=causal, ref_px_frames=refs)
+            source = f"auto: {vram} at {area} px" + (f", less {refs / 1e6:.0f} M px-frames of references" if refs else "")
         window = max(1, frames_to_latent(ceiling, grid, ratio, total, causal))
         overlap = frames_to_latent(overlap_frames, grid, ratio, max(0, window - 1), causal)
         spans = ([(0, total)] if _appended_guides(guider) or _looped(guider)
