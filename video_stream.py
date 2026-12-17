@@ -60,13 +60,15 @@ def probe(tag, path):
 
 class VideoStream:
     def __init__(self, tag, path, out_w, out_h, out_fps, filename_prefix, decode_args=None, force_rate=0.0,
-                 audio=None):
+                 audio=None, alpha=False):
         """`decode_args`: extra output options for the decode (MpiRepairCadence passes
         `-fps_mode passthrough`, so frame i is the file's frame i, never a duplicate ffmpeg made).
         `force_rate` > 0: the frames are read re-timed to that rate, the loaders' own `fps` filter, so frame i is
         Mpi Load Video force_rate's frame i (Lip Sync works at 24 fps, MPI-538).
         `audio` (an AUDIO): this sound goes on the result instead of the source's, padded with silence or cut to
-        the picture (Lip Sync ships the new voice, not the clip's). An AUDIO with no samples = no sound."""
+        the picture (Lip Sync ships the new voice, not the clip's). An AUDIO with no samples = no sound.
+        `alpha`: write_u8() takes RGBA and the result is a transparent .webm (VP9 yuva420p, Opus sound), Mpi Save
+        Video's alpha encode (the Video cut-out Flow, Cubric Studio MPI-2000)."""
         self.tag = tag
         self.path = path
         self.ffmpeg, self.w, self.h, self.fps = probe(tag, path)
@@ -75,12 +77,14 @@ class VideoStream:
         self.decode_args = list(decode_args or [])
         self.force_rate = float(force_rate or 0.0)
         self.audio = audio
+        self.alpha = bool(alpha)
+        self.ext = "webm" if self.alpha else "mp4"
         self.written = 0
 
     def __enter__(self):
         full_output_folder, filename, counter, self.subfolder, _ = folder_paths.get_save_image_path(
             self.filename_prefix, folder_paths.get_output_directory(), self.out_w, self.out_h)
-        self.name = f"{filename}_{counter:05}.mp4"
+        self.name = f"{filename}_{counter:05}.{self.ext}"
         self.out_path = os.path.join(full_output_folder, self.name)
         if self.audio is not None:
             self.has_audio = _audio_has_samples(self.audio)
@@ -88,18 +92,25 @@ class VideoStream:
             self.has_audio = video_has_audio_stream(self.path)
         # With audio the frames go to a temp mp4 first: its length is only known at the end, and
         # finish() cuts or pads the audio to it.
-        self.video_path = tempfile.mktemp(suffix=".mp4", dir=full_output_folder) if self.has_audio else self.out_path
+        self.video_path = (tempfile.mktemp(suffix=f".{self.ext}", dir=full_output_folder) if self.has_audio
+                           else self.out_path)
 
         dec_cmd = _decode_cmd(self.ffmpeg, self.path, self.force_rate)
         if self.decode_args:  # output options go after `-i <file>`, before the rawvideo ones
             dec_cmd = dec_cmd[:3] + self.decode_args + dec_cmd[3:]
         self.dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if self.alpha:
+            # Mpi Save Video's alpha encode: VP9 is the codec the app's player shows alpha from.
+            codec = ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",
+                     "-crf", "20", "-b:v", "0", "-row-mt", "1", "-deadline", "good", "-cpu-used", "4"]
+        else:
+            codec = ["-c:v", "libx264", "-pix_fmt", "yuv420p",
+                     "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",  # libx264/yuv420p need even dimensions
+                     "-preset", "fast", "-crf", "18", "-movflags", "+faststart"]
         self.enc = subprocess.Popen([
-            self.ffmpeg, "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+            self.ffmpeg, "-y", "-f", "rawvideo", "-pix_fmt", "rgba" if self.alpha else "rgb24",
             "-s", f"{self.out_w}x{self.out_h}", "-r", f"{self.out_fps:g}", "-i", "-",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
-            "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",  # libx264/yuv420p need even dimensions
-            "-preset", "fast", "-crf", "18", "-movflags", "+faststart", self.video_path,
+            *codec, self.video_path,
         ], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         self.dec_err, self.enc_err = [], []
         self.drains = [_drain(self.dec.stderr, self.dec_err), _drain(self.enc.stderr, self.enc_err)]
@@ -117,7 +128,11 @@ class VideoStream:
 
     def write(self, frames):
         """Encode float [n, 3, out_h, out_w] frames in 0..1."""
-        data = frames.clamp(0, 1).mul(255).round().to(torch.uint8).permute(0, 2, 3, 1).contiguous().cpu().numpy()
+        self.write_u8(frames.clamp(0, 1).mul(255).round().to(torch.uint8).permute(0, 2, 3, 1))
+
+    def write_u8(self, frames):
+        """Encode uint8 [n, out_h, out_w, 3] frames ([n, out_h, out_w, 4] RGBA with `alpha`)."""
+        data = frames.contiguous().cpu().numpy()
         try:
             self.enc.stdin.write(data.tobytes())
         except BrokenPipeError:
@@ -135,15 +150,18 @@ class VideoStream:
             raise RuntimeError(f"[{self.tag}] ffmpeg decode failed:\n{_tail(self.dec_err)}")
         if self.enc.wait() != 0:
             raise RuntimeError(f"[{self.tag}] ffmpeg encode failed:\n{_tail(self.enc_err)}")
+        # A .webm carries Opus, never AAC (Mpi Save Video's alpha encode); faststart is an mp4 option.
+        enc_audio = ["-c:a", "libopus", "-b:a", "160k"] if self.alpha else ["-c:a", "aac", "-b:a", AUDIO_BITRATE]
+        faststart = [] if self.alpha else ["-movflags", "+faststart"]
         if self.has_audio and self.audio is not None:
             duration = self.written / self.out_fps
             wav = tempfile.mktemp(suffix=".wav")
             try:
                 _write_wav(self.audio["waveform"], self.audio["sample_rate"], wav)
-                # The same encode Mpi Save Video makes of an AUDIO: AAC, padded with silence, cut to the picture.
+                # The same encode Mpi Save Video makes of an AUDIO: padded with silence, cut to the picture.
                 mux = subprocess.run([self.ffmpeg, "-y", "-i", self.video_path, "-i", wav, "-map", "0:v", "-map", "1:a",
-                                      "-c:v", "copy", "-c:a", "aac", "-b:a", AUDIO_BITRATE, "-af", "apad",
-                                      "-t", f"{duration:.6f}", "-movflags", "+faststart", self.out_path],
+                                      "-c:v", "copy", *enc_audio, "-af", "apad",
+                                      "-t", f"{duration:.6f}", *faststart, self.out_path],
                                      capture_output=True)
             finally:
                 if os.path.exists(wav):
@@ -153,19 +171,19 @@ class VideoStream:
         elif self.has_audio:
             duration = self.written / self.out_fps
             head = [self.ffmpeg, "-y", "-i", self.video_path, "-i", self.path, "-map", "0:v", "-map", "1:a:0", "-c:v", "copy"]
-            tail = ["-t", f"{duration:.6f}", "-movflags", "+faststart", self.out_path]
+            tail = ["-t", f"{duration:.6f}", *faststart, self.out_path]
             # An AAC track is untouched, so its packets are COPIED: every lossy re-encode stacks another
             # generation of loss on the clip (extend -> interpolate -> upscale was audible, MPI-1603).
             # A copied track is only cut, never padded. Any other codec is encoded once: ffmpeg will
             # put e.g. Vorbis into an mp4 without complaint, and the app's player cannot play it.
-            if _audio_codec(self.ffmpeg, self.path) == "aac":
+            if not self.alpha and _audio_codec(self.ffmpeg, self.path) == "aac":
                 mux = subprocess.run(head + ["-c:a", "copy"] + tail, capture_output=True)
             else:
-                mux = subprocess.run(head + ["-c:a", "aac", "-b:a", AUDIO_BITRATE, "-af", "apad"] + tail, capture_output=True)
+                mux = subprocess.run(head + enc_audio + ["-af", "apad"] + tail, capture_output=True)
             if mux.returncode != 0:
                 raise RuntimeError(f"[{self.tag}] ffmpeg audio mux failed:\n{mux.stderr.decode('utf-8', 'replace')[-2000:]}")
         return {
-            "ui": {"videos": [{"filename": self.name, "subfolder": self.subfolder, "type": "output", "format": "video/mp4"}]},
+            "ui": {"videos": [{"filename": self.name, "subfolder": self.subfolder, "type": "output", "format": f"video/{self.ext}"}]},
             "result": (self.out_path,),
         }
 
