@@ -118,13 +118,17 @@ class VideoStream:
 
     def read(self, n):
         """Up to n source frames as float32 [n, 3, h, w] in 0..1, or None at the end."""
+        chunk = self.read_u8(n)
+        return None if chunk is None else chunk.permute(0, 3, 1, 2).to(torch.float32).div(255)
+
+    def read_u8(self, n):
+        """Up to n source frames as the decoder's uint8 [n, h, w, 3], or None at the end."""
         frame_bytes = self.w * self.h * 3
         buf = self.dec.stdout.read(frame_bytes * n)
         n = len(buf) // frame_bytes
         if n == 0:
             return None
-        chunk = torch.from_numpy(np.frombuffer(buf[: n * frame_bytes], dtype=np.uint8).reshape(n, self.h, self.w, 3).copy())
-        return chunk.permute(0, 3, 1, 2).to(torch.float32).div(255)
+        return torch.from_numpy(np.frombuffer(buf[: n * frame_bytes], dtype=np.uint8).reshape(n, self.h, self.w, 3).copy())
 
     def write(self, frames):
         """Encode float [n, 3, out_h, out_w] frames in 0..1."""

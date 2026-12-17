@@ -51,10 +51,10 @@ class MpiSaveVideoMatte:
         read = 0
         with VideoStream(tag, video, w, h, rate if rate > 0 else fps, filename_prefix, force_rate=rate,
                          alpha=True) as vs:
-            while (chunk := vs.read(_CHUNK)) is not None:
-                k = chunk.shape[0]
+            # uint8 straight from the decoder: a float round trip is the same bytes and ~2.4 GB more per 4K chunk.
+            while (u8 := vs.read_u8(_CHUNK)) is not None:
+                k = u8.shape[0]
                 if m.shape[0] == 1 or read + k <= m.shape[0]:
-                    u8 = chunk.permute(0, 2, 3, 1).mul(255).round().to(torch.uint8)
                     vs.write_u8(_rgba_from_matte(u8, m if m.shape[0] == 1 else m[read:read + k], torch))
                 read += k
             if m.shape[0] not in (1, read):
