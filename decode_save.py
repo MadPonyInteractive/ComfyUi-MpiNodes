@@ -260,6 +260,17 @@ def tiled_decode_stream(vae, latent, tile_size, overlap, temporal_size, temporal
     return out_shape, parts(), tile_shape
 
 
+def resize_part_u8(data, width, height):
+    """Frames `data` (uint8 [f, H, W, 3] numpy) scaled to `width` x `height` with Lanczos, the filter ImageScale
+    "lanczos" uses (PIL, per frame). One streamed part at a time, so RAM holds a part, never the clip.
+    Cubric Studio MPI-2010: the Upscale Flow's H3 arm renders Steppe's fixed 2x and lands on the picked size here."""
+    import numpy as np
+    from PIL import Image
+
+    return np.stack([np.asarray(Image.fromarray(f).resize((width, height), resample=Image.Resampling.LANCZOS))
+                     for f in data])
+
+
 def _streamable_h3(vae):
     """The H3 video VAE's model when `h3_decode_parts` can stand in for its decode, else None."""
     m = getattr(vae, "first_stage_model", None)
@@ -294,6 +305,10 @@ class MpiDecodeSaveVideo:
                 "temporal_size": ("INT", {"default": 64, "min": 8, "max": 4096, "step": 4,
                                           "tooltip": "Frames decoded at a time. This is also what RAM holds: one window."}),
                 "temporal_overlap": ("INT", {"default": 8, "min": 4, "max": 4096, "step": 4}),
+                "width": ("INT", {"default": 0, "min": 0, "max": 16384, "step": 2,
+                                  "tooltip": "0 = keep. With height above 0: each decoded part is scaled to width x height (Lanczos) before it is written."}),
+                "height": ("INT", {"default": 0, "min": 0, "max": 16384, "step": 2,
+                                   "tooltip": "0 = keep. Both width and height must be above 0 to resize."}),
             },
         }
 
@@ -307,12 +322,13 @@ class MpiDecodeSaveVideo:
         "(Decode + Save held every frame twice as 4-byte floats and bytes: ~56 MB per frame at 2560x1472, the "
         "upscale of an 8 s clip ran a 62 GB Pod out of memory). The frames are the ones VAE Decode returns, bit for "
         "bit; the file is the one Mpi Save Video writes. Any other VAE is decoded whole, then written in chunks. "
-        "Frees VRAM when done. Outputs the .mp4's absolute path. `num_frames` cuts the clip (0 = all)."
+        "Frees VRAM when done. Outputs the .mp4's absolute path. `num_frames` cuts the clip (0 = all). "
+        "`width` + `height` above 0 scale each part to that size (Lanczos) before it is written."
     )
     FUNCTION = "doit"
 
     def doit(self, samples, vae, fps, filename_prefix="MpiVideo", use_audio=True, audio=None, num_frames=0, start_frame=0,
-             tile_size=0, tile_overlap=64, temporal_size=64, temporal_overlap=8):
+             tile_size=0, tile_overlap=64, temporal_size=64, temporal_overlap=8, width=0, height=0):
         import contextlib
         import threading
 
@@ -354,6 +370,9 @@ class MpiDecodeSaveVideo:
                 parts = (images[i:i + 8] for i in range(0, total, 8))
             skip = min(max(0, start_frame or 0), total)
             n_out = min(total - skip, num_frames) if num_frames and num_frames > 0 else total - skip
+            resize = bool(width and height and width > 0 and height > 0 and (width, height) != (w, h))
+            if resize:
+                w, h = int(width), int(height)
 
             out_dir = folder_paths.get_output_directory()
             full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(filename_prefix, out_dir, w, h)
@@ -384,6 +403,8 @@ class MpiDecodeSaveVideo:
                                 continue
                         part = part[: n_out - written, ..., :3]
                         data = part.clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8).cpu().contiguous().numpy()
+                        if resize:
+                            data = resize_part_u8(data, w, h)
                         proc.stdin.write(data.tobytes())
                         written += data.shape[0]
                         bar.update(data.shape[0])
