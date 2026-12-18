@@ -154,6 +154,24 @@ def _aimdo_vram():
     return comfy_aimdo.control.get_total_vram_usage()
 
 
+def _card_free(device):
+    """Free bytes on the whole card as the driver counts them for EVERY process (NVML),
+    plus what this engine's torch allocator holds but is not using; None when the card
+    cannot be asked (not CUDA, no pynvml/amdsmi). torch's own free reading
+    (mem_get_info, which get_free_memory uses) is this process's view: on Windows,
+    driver 621.01, 4 GiB another process held raised nvidia-smi's used by 4.1 GiB and
+    left mem_get_info where it was (Cubric Studio MPI-1991)."""
+    try:
+        if torch.device(device).type != "cuda":
+            return None
+        stats = torch.cuda.memory_stats(device)
+        inactive = stats.get("reserved_bytes.all.current", 0) - stats.get("active_bytes.all.current", 0)
+        total = torch.cuda.get_device_properties(device).total_memory
+        return total - torch.cuda.device_memory_used(device) + inactive
+    except Exception:  # no NVML binding on this engine: keep torch's reading
+        return None
+
+
 def usable_vram(device):
     """(bytes, detail): what the sampler could have on `device` if ComfyUI evicted
     every model - free memory, weights the torch allocator holds for loaded models,
@@ -161,16 +179,25 @@ def usable_vram(device):
     process) is not counted, which is the point. On a RunPod Pod this runs on the
     Pod's engine, so it measures the Pod's GPU.
 
+    Free memory is the smaller of torch's reading and the card's (`_card_free`): torch
+    alone cannot see another program's VRAM on Windows, so windows were sized for an
+    empty card and the run paged instead (MPI-1991).
+
     Dynamic VRAM's pages are counted whole from comfy-aimdo, not per model through
     current_loaded_models: that count read 10.3 GiB usable on 16, 32 and 96 GB
     cards alike (MPI-1866). The detail names each part so a reading can be checked."""
     free = comfy.model_management.get_free_memory(device)
+    card = _card_free(device)
+    seen = f"{free / GIB:.1f} free"
+    if card is not None and card < free:
+        seen = f"{card / GIB:.1f} free on the card (this engine alone reads {free / GIB:.1f})"
+        free = card
     weights = sum(m.model.model.model_loaded_weight_memory
                   for m in comfy.model_management.current_loaded_models
                   if m.device == device)
     paged = _aimdo_vram()
     usable = free + weights + paged
-    return usable, (f"{usable / GIB:.1f} GiB usable VRAM = {free / GIB:.1f} free"
+    return usable, (f"{usable / GIB:.1f} GiB usable VRAM = {seen}"
                     f" + {weights / GIB:.1f} loaded weights + {paged / GIB:.1f} dynamic VRAM")
 
 

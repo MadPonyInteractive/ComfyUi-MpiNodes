@@ -27,6 +27,7 @@ sys.modules["comfy"].model_management = mm
 
 import sampler  # noqa: E402
 
+sampler._card_free = lambda dev: None  # never ask a real card here; tests that need it set their own
 GIB = sampler.GIB
 P2K = 1152 * 2048  # 2.36 M px
 P1M = 768 * 1344   # 1.03 M px
@@ -121,6 +122,26 @@ def test_usable_vram_counts_dynamic_vram_pages_whole():
     assert usable == 81 * GIB, usable
     assert "70.0 dynamic VRAM" in detail, detail
     sys.modules["comfy"].memory_management = types.SimpleNamespace(aimdo_enabled=False)
+
+
+def test_usable_vram_sees_what_other_programs_hold():
+    # MPI-1991: 4 GiB held by another process left torch's free reading at 12.3 GiB on a 16 GB card while the
+    # card had ~8.3 left, so windows were sized for an empty card and the run paged. The card's count wins when lower.
+    mm.get_free_memory = lambda dev: 12 * GIB
+    mm.current_loaded_models = [_Loaded("cuda:0", 2 * GIB)]
+    sys.modules["comfy"].memory_management = types.SimpleNamespace(aimdo_enabled=False)
+    try:
+        sampler._card_free = lambda dev: 8 * GIB
+        usable, detail = sampler.usable_vram("cuda:0")
+        assert usable == 10 * GIB, usable
+        assert "8.0 free on the card" in detail and "reads 12.0" in detail, detail
+        sampler._card_free = lambda dev: 14 * GIB  # the card has more than torch sees: torch's reading stands
+        assert sampler.usable_vram("cuda:0")[0] == 14 * GIB
+        sampler._card_free = lambda dev: None  # no NVML on this engine: torch's reading, as before
+        usable, detail = sampler.usable_vram("cuda:0")
+        assert usable == 14 * GIB and "12.0 free +" in detail, detail
+    finally:
+        sampler._card_free = lambda dev: None
 
 
 # LTX 2.5 stage-2 refines (Cubric Studio MPI-1450), 16 GB card, 13.7 GiB usable:
@@ -246,5 +267,6 @@ if __name__ == "__main__":
     test_ltxv_memory_binds_only_on_small_cards()
     test_usable_vram_counts_evictable_models_on_the_same_device()
     test_usable_vram_counts_dynamic_vram_pages_whole()
+    test_usable_vram_sees_what_other_programs_hold()
     test_h3_references_leave_room_in_the_budget()
     print("ok")
