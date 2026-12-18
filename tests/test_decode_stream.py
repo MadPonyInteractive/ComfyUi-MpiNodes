@@ -195,6 +195,148 @@ def test_no_half_file_after_a_failure():
     assert not [f for f in set(os.listdir(OUT)) - before if f.startswith("dies")]
 
 
+class TiledFakeDecoder:
+    """A stand-in LTX-style video decoder: latent [1, 4, T, h, w] -> frames [1, 3, 4T-3, 4h, 4w]. A conv mixes
+    neighbouring latents (so a window edge matters), and noise is drawn on every call (like LTX's timestep
+    conditioning), so a different call ORDER gives different frames."""
+
+    def __init__(self, seed=0):
+        g = torch.Generator().manual_seed(seed)
+        self.w = torch.randn(3, 4, 3, 3, 3, generator=g) * 0.2
+
+    def decode(self, x):
+        x = x + 0.05 * torch.randn_like(x)
+        y = torch.nn.functional.conv3d(x, self.w, padding=1)
+        t, h, w = x.shape[2:]
+        return torch.nn.functional.interpolate(y, size=(4 * t - 3, 4 * h, 4 * w), mode="trilinear", align_corners=True)
+
+
+class TiledFakeVAE(FakeVAE):
+    """The attributes core's decode_tiled and tiled_decode_stream read from a comfy.sd.VAE with a 3-D latent."""
+    latent_dim = 3
+    handles_tiling = False
+    extra_1d_channel = None
+    output_channels = 3
+    upscale_ratio = (lambda a: max(0, a * 4 - 3), 4, 4)
+    upscale_index_formula = (4, 4, 4)
+    output_device = torch.device("cpu")
+
+    def __init__(self):
+        super().__init__(TiledFakeDecoder())
+
+    def temporal_compression_decode(self):
+        return 4
+
+    def spacial_compression_decode(self):
+        return 4
+
+    def vae_output_dtype(self):
+        return torch.float32
+
+    def process_output(self, image):
+        # comfy.sd.VAE's default (sd.py): IN PLACE, returns its argument, so a "part" would be a view of the
+        # accumulator unless the stream copies it out
+        return image.add_(1.0).div_(2.0).clamp_(0.0, 1.0)
+
+    def _tile_bounded_shape(self, shape, tile_x, tile_y, tile_t):
+        s = list(shape)
+        s[2] = min(s[2], tile_t) if tile_t is not None else s[2]
+        s[3] = min(s[3], tile_y)
+        s[4] = min(s[4], tile_x)
+        return tuple(s)
+
+    def core_decode_tiled(self, latent, tile_size, overlap, temporal_size, temporal_overlap):
+        """What VAE Decode (Tiled) -> comfy.sd.VAE.decode_tiled -> decode_tiled_3d returns, run on core's own
+        comfy.utils.tiled_scale_multidim."""
+        import comfy.utils  # type: ignore
+        if tile_size < overlap * 4:
+            overlap = tile_size // 4
+        if temporal_size < temporal_overlap * 2:
+            temporal_overlap = temporal_overlap // 2
+        temporal_size = max(2, temporal_size // 4)
+        temporal_overlap = max(1, min(temporal_size // 2, temporal_overlap // 4))
+        tx = tile_size // 4
+        fn = lambda a: self.first_stage_model.decode(a.to(self.vae_dtype).to(self.device)).to(dtype=self.vae_output_dtype())
+        out = comfy.utils.tiled_scale_multidim(latent, fn, tile=(max(2, temporal_size), tx, tx),
+                                               overlap=(max(1, temporal_overlap), overlap // 4, overlap // 4),
+                                               upscale_amount=self.upscale_ratio, out_channels=3,
+                                               index_formulas=self.upscale_index_formula, output_device=self.output_device)
+        return self.process_output(out).movedim(1, -1)
+
+
+def tiled_latent(t, hw, seed=1):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(1, 4, t, *hw, generator=g)
+
+
+TILED_ARGS = (32, 8, 32, 8)  # tile_size, overlap, temporal_size, temporal_overlap -> 8-latent tiles, 2-latent overlaps
+
+
+@torch.inference_mode()  # as a ComfyUI prompt runs: process_output updates the decoded tensor in place
+def test_tiled_stream_equals_core_decode_tiled_at_every_length():
+    vae = TiledFakeVAE()
+    for t, hw in ((2, (5, 5)), (5, (6, 5)), (8, (8, 8)), (9, (8, 8)), (13, (9, 11)), (20, (9, 9)), (33, (6, 14)), (50, (5, 5))):
+        z = tiled_latent(t, hw, seed=t)
+        torch.manual_seed(1234)
+        ref = vae.core_decode_tiled(z, *TILED_ARGS)
+        torch.manual_seed(1234)
+        shape, parts, _ = ds.tiled_decode_stream(vae, z, *TILED_ARGS)
+        got = list(parts)
+        assert max(p.shape[0] for p in got) <= max(8, ref.shape[1]) and (len(got) > 1 or t <= 8), (t, [p.shape for p in got])
+        got = torch.cat(got, dim=0)
+        assert got.shape == ref.shape[1:], (t, got.shape, ref.shape)
+        assert list(shape) == [ref.shape[1], ref.shape[2], ref.shape[3]], (t, shape, ref.shape)
+        assert torch.equal(got, ref[0]), (t, (got - ref[0]).abs().max())
+        assert ref.std() > 0.01
+
+
+def test_tiled_stream_runs_under_inference_mode_like_a_comfyui_prompt():
+    # ComfyUI executes every prompt under torch.inference_mode(): the accumulators are inference tensors there and
+    # are updated in place (the real-weights run failed here once outside it).
+    vae = TiledFakeVAE()
+    with torch.inference_mode():
+        z = tiled_latent(20, (9, 9), seed=4)
+        torch.manual_seed(9)
+        ref = vae.core_decode_tiled(z, *TILED_ARGS)
+        torch.manual_seed(9)
+        got = torch.cat(list(ds.tiled_decode_stream(vae, z, *TILED_ARGS)[1]), dim=0)
+        assert torch.equal(got, ref[0])
+
+
+@torch.inference_mode()
+def test_tiled_stream_hands_out_small_parts_and_holds_one_window():
+    vae = TiledFakeVAE()
+    z = tiled_latent(50, (5, 5), seed=3)
+    sizes = [p.shape[0] for p in ds.tiled_decode_stream(vae, z, *TILED_ARGS)[1]]
+    assert max(sizes) <= 8 and sum(sizes) == 4 * 50 - 3 and len(sizes) > 20, sizes
+
+
+@torch.inference_mode()
+def test_tiled_stream_is_none_for_a_vae_that_owns_its_tiling_or_a_batch():
+    vae = TiledFakeVAE()
+    assert ds.tiled_decode_stream(vae, torch.zeros(2, 4, 9, 6, 6), *TILED_ARGS) is None
+    vae.handles_tiling = True
+    assert ds.tiled_decode_stream(vae, tiled_latent(9, (6, 6)), *TILED_ARGS) is None
+
+
+@torch.inference_mode()
+def test_node_tiled_file_matches_save_video_of_core_decode_tiled():
+    vae = TiledFakeVAE()
+    z = tiled_latent(20, (6, 7), seed=21)
+    torch.manual_seed(77)
+    whole = vae.core_decode_tiled(z, *TILED_ARGS)
+    ref = read_frames(save_ref(whole.reshape(-1, *whole.shape[-3:]), 24.0, "tiled_ref"))
+    torch.manual_seed(77)
+    got_path = ds.MpiDecodeSaveVideo().doit({"samples": z}, vae, 24.0, "tiled_got", tile_size=32, tile_overlap=8,
+                                            temporal_size=32, temporal_overlap=8)["result"][0]
+    got = read_frames(got_path)
+    assert got.shape == ref.shape and np.array_equal(got, ref), (got.shape, ref.shape)
+    # and the cut keeps working over the tiled path
+    cut = read_frames(ds.MpiDecodeSaveVideo().doit({"samples": z}, vae, 24.0, "tiled_cut", start_frame=5, num_frames=20,
+                                                   tile_size=32, tile_overlap=8, temporal_size=32, temporal_overlap=8)["result"][0])
+    assert cut.shape[0] == 20
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
