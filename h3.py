@@ -24,15 +24,32 @@ TRAINED_MIN = 124
 TRAINED_MAX = 362
 
 
-def snap_h3_frames(frames: int) -> int:
-    """Nearest valid H3 frame count (n % 17 == 5), minimum 5.
+# H3's sound runs at 40 Hz beside the 24 fps picture, so a length lands on a whole
+# sound step only when its frames divide by 3. On the 17k+5 grid that is 39 + 51j
+# (39, 90, 141, 192, 243 ...). An off-clock length (107, 124, 158) starts sound and
+# picture out of step: Extend popped at every 3 s and 5 s join (Cubric Studio
+# MPI-2014), and every H3 length now lands on the clock (MPI-2018).
+_CLOCK_STEP = _GRID * 3
+_CLOCK_OFFSET = 39
+# A loop's turn is its length minus 5 frames, so the turn is on the clock at
+# 51m + 5 frames (56, 107, 158 ...): both loops judged seamless were 107 and 158.
+_LOOP_OFFSET = _OFFSET
 
-    Core snaps UP, which maximises the error — 4 s asks for 96 frames and gets
-    107 (4.46 s) when 90 (3.75 s) is closer. Nearest is never worse. The result
-    is already valid, so the core node's own snap leaves it alone.
+
+def snap_h3_frames(frames: int) -> int:
+    """Nearest H3 frame count on the sound clock (39 + 51j), minimum 39.
+
+    Core snaps UP, which maximises the error. Nearest is never worse. The result
+    is on the 17k+5 grid, so the core node's own snap leaves it alone.
     """
-    k = round((frames - _OFFSET) / _GRID)
-    return max(_OFFSET, k * _GRID + _OFFSET)
+    j = round((frames - _CLOCK_OFFSET) / _CLOCK_STEP)
+    return _CLOCK_OFFSET + _CLOCK_STEP * max(0, j)
+
+
+def snap_h3_loop_frames(frames: int) -> int:
+    """Nearest H3 loop length whose turn (length - 5) is on the sound clock: 51m + 5, minimum 56."""
+    m = round((frames - _LOOP_OFFSET) / _CLOCK_STEP)
+    return _LOOP_OFFSET + _CLOCK_STEP * max(1, m)
 
 
 class MpiH3Length:
@@ -47,20 +64,23 @@ class MpiH3Length:
                         "min": 0.2,
                         "max": 150.0,
                         "step": 0.1,
-                        "tooltip": "Wanted duration. H3 can only land on a 17k+5 frame grid at 24 fps, so the `seconds` output is what you will actually get.",
+                        "tooltip": "Wanted duration. H3 lands cleanly only on 39 + 51j frames at 24 fps (its sound clock), so the `seconds` output is what you will actually get.",
                     },
                 ),
+            },
+            "optional": {
+                "loop": ("BOOLEAN", {"default": False, "tooltip": "A seamless loop: its turn (length - 5 frames) lands on the sound clock instead, so the length is 51m + 5 frames (56, 107, 158 ...). Wire the graph's loop switch here."}),
             },
         }
 
     RETURN_TYPES = ("INT", "FLOAT", "BOOLEAN")
     RETURN_NAMES = ("frames", "seconds", "in_trained_range")
     CATEGORY = "MpiNodes/Utils"
-    DESCRIPTION = "Convert a wanted duration into a valid MiniMax H3 frame count. H3 only generates n % 17 == 5 frames at 24 fps, so exact whole seconds are mostly impossible - 8 s is the shortest one that lands. Wire `frames` into the H3 node's `length`, and show `seconds` in the UI instead of what was asked for. `in_trained_range` is false outside 124-362 frames (~5.2-15.1 s), where the model still runs but was not trained."
+    DESCRIPTION = "Convert a wanted duration into a MiniMax H3 frame count on its sound clock. H3 makes picture at 24 fps and sound at 40 Hz; they line up only at 39 + 51j frames (39, 90, 141, 192 ... - 2.125 s apart, 8 s is the one whole second), so this snaps to the nearest of those. With `loop` on, the loop's turn lands on the clock instead (51m + 5 frames). Wire `frames` into the H3 node's `length`, and show `seconds` in the UI instead of what was asked for. `in_trained_range` is false outside 124-362 frames (~5.2-15.1 s), where the model still runs but was not trained."
     FUNCTION = "doit"
 
-    def doit(self, seconds: float):
-        frames = snap_h3_frames(round(seconds * FPS))
+    def doit(self, seconds: float, loop: bool = False):
+        frames = (snap_h3_loop_frames if loop else snap_h3_frames)(round(seconds * FPS))
         return (frames, frames / FPS, TRAINED_MIN <= frames <= TRAINED_MAX)
 
 
@@ -1541,7 +1561,15 @@ if __name__ == "__main__":
     assert rewrite_prompt_tags("<Audio 1>", [], [(1, True)], [1]) == "<Audio 2>"
 
     assert collect_refs({})["packed"] == ({}, {}, {}, {})
-    assert snap_h3_frames(96) == 90 and snap_h3_frames(5) == 5
+    assert snap_h3_frames(96) == 90 and snap_h3_frames(5) == 39
+    # Every length on the sound clock (MPI-2018): 17k+5 AND a whole 40 Hz step.
+    for _n in range(1, 400):
+        _s = snap_h3_frames(_n)
+        assert _s % 17 == 5 and _s % 3 == 0, (_n, _s)
+        _l = snap_h3_loop_frames(_n)
+        assert _l % 17 == 5 and (_l - 5) % 51 == 0 and _l >= 56, (_n, _l)
+    assert [snap_h3_frames(s * 24) for s in (2, 3, 5, 6, 7, 8)] == [39, 90, 141, 141, 192, 192]
+    assert [snap_h3_loop_frames(s * 24) for s in (2, 4, 5, 7)] == [56, 107, 107, 158]
 
     # The packing walk pack_video_mask rides on. A step's span depends on its
     # ABSOLUTE index, so walking forwards must agree with tail_span counting back;
@@ -1563,7 +1591,7 @@ if __name__ == "__main__":
         assert _n in _exact, _n
     # ...and the counts the guard rejects really are the ones that lose frames.
     assert 6 not in _exact and latent_frames(2) == 5, 'a 6-frame clip packs to 5'
-    assert snap_h3_frames(6) == 5 and snap_h3_frames(56) == 56
+    assert snap_h3_frames(6) == 39 and snap_h3_frames(56) == 39
 
     # --- masked prefix: the arithmetic that fails silently -----------------
     # The only context lengths on BOTH clocks. 39 / 90 / 141 are the ones the
