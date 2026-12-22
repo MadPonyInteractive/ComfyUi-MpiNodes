@@ -98,7 +98,9 @@ def h3_encode_clips(vae, clips):
         mean = torch.chunk(moments.float(), 2, dim=1)[0]
         mean = ((mean - model.latents_mean.view(1, -1, 1, 1, 1).to(mean))
                 / model.latents_std.view(1, -1, 1, 1, 1).to(mean))
-    return mean.to(dtype=vae.vae_output_dtype())
+    # Contiguous like `vae.encode`'s copy: in the encoder's own layout the same values round differently in the next GPU
+    # node, and the finished upscale is no longer the same video.
+    return mean.to(dtype=vae.vae_output_dtype()).contiguous()
 
 
 class MpiH3EncodeVideoFile:

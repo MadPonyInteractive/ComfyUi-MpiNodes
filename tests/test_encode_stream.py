@@ -111,6 +111,21 @@ def test_same_latent_as_the_whole_clip():
         assert audio.shape[-1] > 0
 
 
+def test_the_latent_is_contiguous():
+    """The real encoder ends in a permuted layout. `vae.encode` hands out a contiguous copy; the same values in another
+    layout round differently in a GPU bilinear upscale, and the finished video changes."""
+    model, path = VAE.first_stage_model, clip(39)
+    want = old_path(path, 39)
+    real = model._adaptive_encode
+    model._adaptive_encode = lambda x: real(x).permute(0, 2, 3, 4, 1).contiguous().permute(0, 4, 1, 2, 3)
+    try:
+        got = encode(path, 39)[0]
+    finally:
+        del model._adaptive_encode
+    assert torch.equal(got, want)
+    assert got.is_contiguous(), got.stride()
+
+
 def test_force_rate_matches_the_loader():
     path = clip(60, fps=30)
     assert torch.equal(encode(path, 56)[0], old_path(path, 56))
