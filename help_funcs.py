@@ -365,14 +365,46 @@ def remap_lora_h3_tiny(lora):
     return out
 
 
+# A pruned H3 reads the timestep as coordinates on a small basis of the time-embedding curve (`adaln_t_table`), and a
+# pruned LoRA's adaln lora_A is cut for ONE such basis: the published ones (lightx2v's `pruned/` files) for the 8
+# columns of Comfy-Org's ref2va, kept here. H3-Tiny ref2va has 16, the same 8 with columns 2, 4 and 7 SIGN-FLIPPED plus
+# 8 near-zero ones: unfitted, core drops every adaln weight ("shape is invalid") yet still adds its bias half, and
+# zero-padding alone would fit the shape and push three directions the wrong way (Cubric Studio MPI-2035).
+_H3_CURVE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "h3_adaln_curve_ref2va.safetensors")
+_H3_ADALN_A = ".adaln_proj.linear.lora_A.weight"
+
+
+def fit_lora_adaln(lora, table):
+    """A pruned H3 LoRA dict with its adaln lora_A moved onto the model's own curve basis `table` [grid, k]."""
+    keys = [k for k, v in lora.items() if k.endswith(_H3_ADALN_A) and v.shape[1] != table.shape[1]]
+    if not keys:
+        return lora
+    curve = comfy.utils.load_torch_file(_H3_CURVE_FILE, safe_load=True)["adaln_t_table"].double()
+    table = table.detach().cpu().double()
+    if table.shape[0] != curve.shape[0] or any(lora[k].shape[1] != curve.shape[1] for k in keys):
+        return lora
+    # curve = table @ to_curve; rtol drops the near-zero columns, which hold only rounding noise
+    to_curve = torch.linalg.pinv(table, rtol=1e-4) @ curve
+    if (table @ to_curve - curve).norm() > 1e-3 * curve.norm():
+        return lora
+    out = dict(lora)
+    for k in keys:
+        a = lora[k]
+        out[k] = (a.double() @ to_curve.T.to(a.device)).to(a.dtype)
+    return out
+
+
 def fit_lora_to_model(lora, model):
-    """The LoRA dict to apply to `model`: as is, or renumbered when the model is H3-Tiny."""
+    """The LoRA dict to apply to `model`: as is, or renumbered and re-based when the model is H3-Tiny."""
     if not lora or not _is_h3_tiny(model):
         return lora
-    hit = _h3_tiny_lora_cache.get(id(lora))
+    table = getattr(model.model.diffusion_model, "adaln_t_table", None)
+    width = 0 if table is None else table.shape[1]
+    hit = _h3_tiny_lora_cache.get((id(lora), width))
     if hit is None or hit[0] is not lora:
-        hit = (lora, remap_lora_h3_tiny(lora))
-        _h3_tiny_lora_cache[id(lora)] = hit
+        fitted = remap_lora_h3_tiny(lora)
+        hit = (lora, fitted if table is None else fit_lora_adaln(fitted, table))
+        _h3_tiny_lora_cache[(id(lora), width)] = hit
     return hit[1]
 
 
