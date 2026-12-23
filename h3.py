@@ -355,8 +355,14 @@ class MpiH3References:
         # leaves addressing core's ordinals. See rewrite_prompt_tags.
         prompt = rewrite_prompt_tags(prompt, image_slots, video_slots, audio_slots)
 
+        # The reference part is read once and kept: a new prompt on the same pictures
+        # re-reads only the prompt (h3_ref_cache, Cubric Studio MPI-2038).
+        try:
+            from .h3_ref_cache import KeptPictureClip
+        except ImportError:  # run outside the package (tests)
+            from h3_ref_cache import KeptPictureClip
         output = MiniMaxH3ReferenceToVideo.execute(
-            clip=clip, vae=vae, audio_vae=audio_vae, prompt=prompt,
+            clip=KeptPictureClip(clip), vae=vae, audio_vae=audio_vae, prompt=prompt,
             width=width, height=height, length=length,
             ref_image_size=ref_image_size,
             ref_images=ref_images or None,
