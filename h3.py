@@ -340,6 +340,15 @@ class MpiH3References:
 
         refs = collect_refs(kwargs)
         ref_images, ref_videos, ref_video_audios, ref_audios = refs["packed"]
+        # The reference part is read by the text encoder once and kept: a new prompt on the
+        # same references re-reads only the prompt (h3_ref_cache, Cubric Studio MPI-2038).
+        # They are named here, before the levelling below touches a pixel.
+        try:
+            from .h3_ref_cache import KeptPictureClip, source_key
+        except ImportError:  # run outside the package (tests)
+            from h3_ref_cache import KeptPictureClip, source_key
+        kept_clip = KeptPictureClip(clip, source_key(ref_images, ref_videos, ref_video_audios, ref_audios,
+                                                     width, height, length, ref_image_size))
         image_slots, video_slots, audio_slots = refs["slots"]
         # H3 copies a picture's grade too, and the VAE round trip takes ~2-3 levels off it:
         # level each picture first (h3_keyframes.level_reference, MPI-1597). Videos untouched.
@@ -355,14 +364,8 @@ class MpiH3References:
         # leaves addressing core's ordinals. See rewrite_prompt_tags.
         prompt = rewrite_prompt_tags(prompt, image_slots, video_slots, audio_slots)
 
-        # The reference part is read once and kept: a new prompt on the same pictures
-        # re-reads only the prompt (h3_ref_cache, Cubric Studio MPI-2038).
-        try:
-            from .h3_ref_cache import KeptPictureClip
-        except ImportError:  # run outside the package (tests)
-            from h3_ref_cache import KeptPictureClip
         output = MiniMaxH3ReferenceToVideo.execute(
-            clip=KeptPictureClip(clip), vae=vae, audio_vae=audio_vae, prompt=prompt,
+            clip=kept_clip, vae=vae, audio_vae=audio_vae, prompt=prompt,
             width=width, height=height, length=length,
             ref_image_size=ref_image_size,
             ref_images=ref_images or None,

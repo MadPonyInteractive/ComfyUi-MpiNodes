@@ -25,9 +25,10 @@ What core's forward cannot do by itself, and the two forward hooks here do for i
 The kept read belongs to the encoder FILE, not the CLIP object: the engine's RAM-pressure
 cache lets go of a loader's output between two prompts and loads it again (cheap, the file is
 mapped), so an object-keyed read never survived to the next prompt in the app. It is dropped
-when its pictures fall out of the two newest sets, and when the engine unloads all its models
-(the host app does that when another model family comes in, and the engine itself on an
-out-of-memory error).
+when its pictures fall out of the two newest sets, and when the engine frees its memory (the
+/free call with free_memory, which resets the executor: the host app sends it when another
+model family comes in). NOT on unload_all_models: a graph's own MpiClearVram calls that on
+every run, and a read dropped there never reached the next prompt either.
 """
 
 import contextlib
@@ -66,6 +67,19 @@ def items_key(ref_items):
             ts = tuple(item["timestamps"]) if item.get("timestamps") is not None else None
             key.append((item["type"], tuple(data.shape), tensor_digest(data), ts))
     return tuple(key)
+
+
+def source_key(ref_images, ref_videos, ref_video_audios, ref_audios, *settings):
+    """Identity of the references as the NODE received them, before it levels or sizes them.
+
+    The levelling offset comes off a GPU VAE round trip: keyed on the levelled pixels, one
+    float bit of difference between two runs would read every picture again.
+    """
+    key = [("image", name, tuple(t.shape), tensor_digest(t)) for name, t in ref_images.items()]
+    # a clip is told apart by every 8th frame: hashing 15 s of float video costs seconds
+    key += [("video", name, tuple(t.shape), tensor_digest(t[::8])) for name, t in ref_videos.items()]
+    key += [("audio", name) for name in list(ref_video_audios) + list(ref_audios)]
+    return tuple(key) + tuple(settings)
 
 
 def estimate_rows(ref_items):
@@ -173,19 +187,20 @@ def encoder_identity(clip):
     return files + (repr(clip_type), repr(sorted((k, repr(v)) for k, v in (options or {}).items())))
 
 
-def _drop_with_engine_models():
-    """Empty the kept reads whenever the engine unloads all its models."""
-    import comfy.model_management as mm
-    core = mm.unload_all_models
-    if getattr(core, "_mpi_kept_reads", False):
+def _drop_with_engine_memory():
+    """Empty the kept reads whenever the engine frees its memory (PromptExecutor.reset)."""
+    import sys
+    executor = getattr(sys.modules.get("execution"), "PromptExecutor", None)   # absent outside a running engine
+    if executor is None or getattr(executor.reset, "_mpi_kept_reads", False):
         return
+    core = executor.reset
 
-    def unload_all_models(*args, **kwargs):
+    def reset(self, *args, **kwargs):
         _KEPT.clear()
-        return core(*args, **kwargs)
+        return core(self, *args, **kwargs)
 
-    unload_all_models._mpi_kept_reads = True
-    mm.unload_all_models = unload_all_models
+    reset._mpi_kept_reads = True
+    executor.reset = reset
 
 
 def unsupported(clip):
@@ -246,8 +261,12 @@ def _ids(clip, tokens):
     return [t[0] for t in tokens[clip.cond_stage_model.clip][0]]
 
 
-def encode_kept(clip, text, ref_items):
-    """Same result as clip.encode_from_tokens_scheduled(clip.tokenize(text, minimax_ref_items=ref_items))."""
+def encode_kept(clip, text, ref_items, source=None):
+    """Same result as clip.encode_from_tokens_scheduled(clip.tokenize(text, minimax_ref_items=ref_items)).
+
+    `source` names the references upstream of any processing (see source_key); without it the
+    items' own pixels do.
+    """
     import torch
     import comfy.model_management as mm
     from comfy.text_encoders.minimax import token_tags_from_embeds_info
@@ -257,10 +276,13 @@ def encode_kept(clip, text, ref_items):
     sdclip = getattr(model, model.clip)
     qwen = sdclip.transformer
     llama = qwen.model
-    key = (encoder_identity(clip), items_key(ref_items))
+    sizes = tuple(tuple(i["data"].shape) if i.get("data") is not None else i["type"] for i in ref_items)
+    key = (encoder_identity(clip), sizes, source if source is not None else items_key(ref_items))
 
     entry = _find(key)
     if entry is None:
+        if _KEPT:
+            _log("no kept read is for these references (%d kept): reading them" % len(_KEPT))
         need = kv_gb(estimate_rows(ref_items), llama.config)
         free = _available_gb()
         if free - need < RAM_FLOOR_GB:
@@ -280,7 +302,7 @@ def encode_kept(clip, text, ref_items):
         entry = {"key": key, "hidden": hidden.float().to("cpu"), "kv": kv,
                  "info": [_light_info(e) for e in info], "rows": embeds.shape[1], "gb": gb}
         _KEPT.append(entry)
-        _drop_with_engine_models()
+        _drop_with_engine_memory()
         _log("pictures read: %d tokens in %.0f s, kept in %.1f GB of RAM for the next prompt"
              % (entry["rows"], time.perf_counter() - t0, gb))
     else:
@@ -312,8 +334,9 @@ class _Pending:
 class KeptPictureClip:
     """A CLIP as core's H3 reference node sees it, with the reference part read once."""
 
-    def __init__(self, clip):
+    def __init__(self, clip, source=None):
         self._clip = clip
+        self._source = source
 
     def __getattr__(self, name):
         return getattr(self._clip, name)
@@ -330,6 +353,6 @@ class KeptPictureClip:
     def encode_from_tokens_scheduled(self, tokens, *args, **kwargs):
         if isinstance(tokens, _Pending):
             if not args and not kwargs:
-                return encode_kept(self._clip, tokens.text, tokens.ref_items)
+                return encode_kept(self._clip, tokens.text, tokens.ref_items, self._source)
             tokens = self._clip.tokenize(tokens.text, **tokens.kwargs)
         return self._clip.encode_from_tokens_scheduled(tokens, *args, **kwargs)

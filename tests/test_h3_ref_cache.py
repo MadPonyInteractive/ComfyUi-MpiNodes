@@ -67,6 +67,13 @@ def check_key_and_estimate():
     assert rc.estimate_rows([a, {"type": "audio"}]) == 6
     video = {"type": "video", "data": torch.zeros(5, 64, 96, 3)}
     assert rc.estimate_rows([video]) == 18      # 3 two-frame blocks
+    img = {"ref_image_1": torch.zeros(1, 8, 8, 3)}
+    vid = {"ref_video_1": torch.zeros(20, 8, 8, 3)}
+    k = rc.source_key(img, vid, {}, {"ref_audio_1": None}, 1344, 768, 141, "max")
+    assert k == rc.source_key(dict(img), dict(vid), {}, {"ref_audio_1": None}, 1344, 768, 141, "max")
+    assert k != rc.source_key(img, vid, {}, {"ref_audio_1": None}, 1344, 768, 141, "match"), "the size setting is part of it"
+    assert k != rc.source_key({"ref_image_1": torch.ones(1, 8, 8, 3)}, vid, {}, {"ref_audio_1": None}, 1344, 768, 141, "max")
+    assert k != rc.source_key(img, vid, {}, {}, 1344, 768, 141, "max")
     assert abs(rc.kv_gb(14088, Qwen3VL_32BConfig()) - 5.37) < 0.01   # measured on the real encoder
 
 
@@ -110,12 +117,26 @@ def check_identity_and_drop():
     other.patcher.cached_patcher_init = (None, ([rc.__file__], None, "MINIMAX", {}))
     assert rc.encoder_identity(other) != rc.encoder_identity(clip)
 
-    rc._KEPT.append({"key": "x"})
-    rc._drop_with_engine_models()
-    rc._drop_with_engine_models()                       # wraps once
-    assert rc._KEPT, "kept until the engine unloads"
-    mm.unload_all_models()
-    assert not rc._KEPT, "the engine unloading all models empties the kept reads"
+    # dropped when the engine frees its memory, not when a graph's MpiClearVram unloads the models
+    import sys
+    import types
+
+    class PromptExecutor:
+        def reset(self):
+            self.was_reset = True
+
+    sys.modules["execution"] = types.SimpleNamespace(PromptExecutor=PromptExecutor)
+    try:
+        rc._KEPT.append({"key": "x"})
+        rc._drop_with_engine_memory()
+        rc._drop_with_engine_memory()                   # wraps once
+        mm.unload_all_models()
+        assert rc._KEPT, "kept through unload_all_models"
+        e = PromptExecutor()
+        e.reset()
+        assert e.was_reset and not rc._KEPT, "the executor's reset empties the kept reads"
+    finally:
+        del sys.modules["execution"]
 
 
 if __name__ == "__main__":
