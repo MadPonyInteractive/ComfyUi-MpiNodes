@@ -22,16 +22,20 @@ What core's forward cannot do by itself, and the two forward hooks here do for i
     VRAM. The tuple cache is used, each layer's part moved to RAM as it is made and back to
     the GPU only while that layer runs.
 
-The kept read is dropped when its pictures fall out of the two newest sets, and with the
-CLIP object itself (a new model in the graph, or the engine freeing its models).
+The kept read belongs to the encoder FILE, not the CLIP object: the engine's RAM-pressure
+cache lets go of a loader's output between two prompts and loads it again (cheap, the file is
+mapped), so an object-keyed read never survived to the next prompt in the app. It is dropped
+when its pictures fall out of the two newest sets, and when the engine unloads all its models
+(the host app does that when another model family comes in, and the engine itself on an
+out-of-memory error).
 """
 
 import contextlib
 import hashlib
+import os
 import time
-import weakref
 
-# Newest last. Each: {"key", "model" (weakref), "hidden", "kv", "info", "rows", "gb"}.
+# Newest last. Each: {"key", "hidden", "kv", "info", "rows", "gb"}.
 _KEPT = []
 MAX_KEPT = 2          # Upscale High reads the same pictures at two sizes
 RAM_FLOOR_GB = 10.0   # never keep a read that would leave less system RAM than this
@@ -158,6 +162,32 @@ def read_after(llama, embeds, kv, **forward):
 # The CLIP side
 # ---------------------------------------------------------------------------
 
+def encoder_identity(clip):
+    """The text encoder as loaded from disk: its file(s) and how it was loaded. None when unknown."""
+    init = getattr(clip.patcher, "cached_patcher_init", None)
+    try:
+        paths, _, clip_type, options = init[1][:4]
+        files = tuple((os.path.normcase(os.path.abspath(f)), os.path.getsize(f), os.path.getmtime(f)) for f in paths)
+    except (TypeError, IndexError, ValueError, OSError):
+        return None
+    return files + (repr(clip_type), repr(sorted((k, repr(v)) for k, v in (options or {}).items())))
+
+
+def _drop_with_engine_models():
+    """Empty the kept reads whenever the engine unloads all its models."""
+    import comfy.model_management as mm
+    core = mm.unload_all_models
+    if getattr(core, "_mpi_kept_reads", False):
+        return
+
+    def unload_all_models(*args, **kwargs):
+        _KEPT.clear()
+        return core(*args, **kwargs)
+
+    unload_all_models._mpi_kept_reads = True
+    mm.unload_all_models = unload_all_models
+
+
 def unsupported(clip):
     """Why this CLIP must take core's one-pass encode, or None when the kept read applies."""
     try:
@@ -169,6 +199,10 @@ def unsupported(clip):
         return "the CLIP carries hooks"
     if getattr(clip, "layer_idx", None) is not None:
         return "the CLIP's last layer was moved"
+    if getattr(clip.patcher, "patches", None):
+        return "the CLIP carries LoRA patches"
+    if encoder_identity(clip) is None:
+        return "the CLIP did not come from a core loader"
     model = clip.cond_stage_model
     sdclip = getattr(model, getattr(model, "clip", ""), None)
     qwen = getattr(sdclip, "transformer", None)
@@ -180,10 +214,9 @@ def unsupported(clip):
     return None
 
 
-def _find(model, key):
-    _KEPT[:] = [e for e in _KEPT if e["model"]() is not None]
+def _find(key):
     for e in _KEPT:
-        if e["model"]() is model and e["key"] == key:
+        if e["key"] == key:
             _KEPT.remove(e)
             _KEPT.append(e)
             return e
@@ -224,9 +257,9 @@ def encode_kept(clip, text, ref_items):
     sdclip = getattr(model, model.clip)
     qwen = sdclip.transformer
     llama = qwen.model
-    key = (items_key(ref_items), getattr(clip.patcher, "patches_uuid", None))
+    key = (encoder_identity(clip), items_key(ref_items))
 
-    entry = _find(model, key)
+    entry = _find(key)
     if entry is None:
         need = kv_gb(estimate_rows(ref_items), llama.config)
         free = _available_gb()
@@ -244,9 +277,10 @@ def encode_kept(clip, text, ref_items):
             hidden, kv = read_kept(llama, embeds, position_ids=pos, embeds_info=info,
                                    visual_pos_masks=vmask, deepstack_embeds=deep)
         gb = sum(k.numel() * k.element_size() + v.numel() * v.element_size() for k, v, _ in kv) / 1024 ** 3
-        entry = {"key": key, "model": weakref.ref(model), "hidden": hidden.float().to("cpu"), "kv": kv,
+        entry = {"key": key, "hidden": hidden.float().to("cpu"), "kv": kv,
                  "info": [_light_info(e) for e in info], "rows": embeds.shape[1], "gb": gb}
         _KEPT.append(entry)
+        _drop_with_engine_models()
         _log("pictures read: %d tokens in %.0f s, kept in %.1f GB of RAM for the next prompt"
              % (entry["rows"], time.perf_counter() - t0, gb))
     else:

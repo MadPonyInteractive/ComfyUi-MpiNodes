@@ -97,8 +97,30 @@ def check_falls_back_to_core():
     assert rc.unsupported(FakeClip(hooks=object())) == "the CLIP carries hooks"
 
 
+def check_identity_and_drop():
+    import comfy.model_management as mm
+    clip = FakeClip()
+    assert rc.encoder_identity(clip) is None            # no loader record
+    here = os.path.abspath(__file__)
+    clip.patcher.cached_patcher_init = (None, ([here], None, "MINIMAX", {}))
+    again = FakeClip()                                  # the loader ran again: a new object, the same file
+    again.patcher.cached_patcher_init = (None, ([here], None, "MINIMAX", {}))
+    assert rc.encoder_identity(clip) == rc.encoder_identity(again) is not None
+    other = FakeClip()
+    other.patcher.cached_patcher_init = (None, ([rc.__file__], None, "MINIMAX", {}))
+    assert rc.encoder_identity(other) != rc.encoder_identity(clip)
+
+    rc._KEPT.append({"key": "x"})
+    rc._drop_with_engine_models()
+    rc._drop_with_engine_models()                       # wraps once
+    assert rc._KEPT, "kept until the engine unloads"
+    mm.unload_all_models()
+    assert not rc._KEPT, "the engine unloading all models empties the kept reads"
+
+
 if __name__ == "__main__":
     check_same_as_one_pass()
     check_key_and_estimate()
     check_falls_back_to_core()
+    check_identity_and_drop()
     print("ok")
