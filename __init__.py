@@ -125,6 +125,7 @@ from .qwen21_prune import MpiQwen21PruneRefs
 from .ph3 import MpiPH3ImageConditioning, MpiPH3Sigmas, MpiPH3UpsamplerImages
 from .vram import MpiClearVram, MpiClearVramEnd
 from .decode_save import MpiDecodeSaveVideo
+from .people import MpiPeopleKeep, MpiDecodeSaveVideoPeople
 from .h3_encode_stream import MpiH3EncodeVideoFile
 from .sampler import MpiChainedWindowSampler, MpiStepWindowedSampler, MpiWindowedSampler
 from .video import MpiAudioRange, MpiAudioSplice, MpiHasAudio, MpiSaveVideo, MpiLoadVideo, MpiLoadAudio, MpiLoadVideoUpload, MpiLoadAudioUpload
@@ -338,6 +339,8 @@ NODE_CLASS_MAPPINGS = {
     "MpiHasAudio": MpiHasAudio,
     "MpiSaveVideo": MpiSaveVideo,
     "MpiDecodeSaveVideo": MpiDecodeSaveVideo,
+    "MpiPeopleKeep": MpiPeopleKeep,
+    "MpiDecodeSaveVideoPeople": MpiDecodeSaveVideoPeople,
     "MpiH3EncodeVideoFile": MpiH3EncodeVideoFile,
     "MpiLoadVideo": MpiLoadVideo,
     "MpiLoadAudio": MpiLoadAudio,
@@ -510,6 +513,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MpiHasAudio": "Mpi Has Audio",
     "MpiSaveVideo": "Mpi Save Video",
     "MpiDecodeSaveVideo": "Mpi VAE Decode + Save Video (Streaming)",
+    "MpiPeopleKeep": "Mpi People Keep",
+    "MpiDecodeSaveVideoPeople": "Mpi VAE Decode + Save Video (Keep People)",
     "MpiH3EncodeVideoFile": "Mpi H3 Encode Video File (Streaming)",
     "MpiLoadVideo": "Mpi Load Video",
     "MpiLoadAudio": "Mpi Load Audio",
